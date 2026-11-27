@@ -2352,7 +2352,7 @@ using s26ts::tsum_token;
 using s26ts::tsum_lane;
 using s26ts::pow2_ceil;
 // gr_down_q8_kernel / gr_up_q8_kernel with every per-token warp sum done as one transposed butterfly per row (tsum)
-template <int T, int RPW = Q8_RPW, bool PFS = false>
+template <int T, int RPW = Q8_RPW, bool PFS = false, bool VEC = false>
 __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
@@ -2368,11 +2368,28 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
     const int sub = lane & 7, bl = lane >> 3;
     const int tk = tsum_token<P>(lane);
     const bool owner = lane == tsum_lane<P>(tk) && tk < T;
+    // The 680-byte slices start at byte 0 or 8 within a vector. The 688-byte
+    // aligned span never crosses a row boundary (even slices borrow the next
+    // eight bytes; odd slices borrow the previous eight).
+    constexpr int slice_bytes = Q8_KC / 32 * Q8B;
+    constexpr int vecs = (slice_bytes + 15) / 16;
+    __shared__ uint4 weight[VEC ? WARPS * RPW * vecs : 1];
+    const int shift = (kc * slice_bytes) & 15;
+    if constexpr (VEC) {
+        if (!inj) {
+            const uint8_t* first = wb + (size_t) rg * WARPS * RPW * (D / 32) * Q8B + kc * slice_bytes - shift;
+            for (int j = t; j < WARPS * RPW * vecs; j += THREADS) {
+                const int r = j / vecs;
+                weight[j] = reinterpret_cast<const uint4*>(first + (size_t) r * (D / 32) * Q8B)[j % vecs];
+            }
+        }
+    }
     uint32_t q[RPW][Q8_SPB];
     float dq[RPW][Q8_SPB];
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         if (r >= nrows || inj_bf16) break;
+        if constexpr (VEC) { if (!inj) break; }
         const uint8_t* row = wb + (size_t) (row0 + r) * (D / 32) * Q8B + (size_t) kc * (Q8_KC / 32) * Q8B;
 #pragma unroll
         for (int s = 0; s < Q8_SPB; ++s) {
@@ -2461,6 +2478,10 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                 const uint2 b = *reinterpret_cast<const uint2*>(m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
                 w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
                                 __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
+            } else if (VEC && !inj) {
+                const auto* blk = reinterpret_cast<const uint8_t*>(&weight[(warp * RPW + r) * vecs]) +
+                                  shift + (4 * s + bl) * Q8B;
+                w = q8_four(q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16, q8_half(q8_ld16(blk)));
             } else {
                 w = q8_four(q[r][s], dq[r][s]);
             }
@@ -2477,7 +2498,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
     }
 }
 
-template <int T, bool PF = false>
+template <int T, bool PF = false, bool VEC = false>
 __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const float* __restrict__ part,
                                                                 const float* __restrict__ ssg) {
     constexpr int P = pow2_ceil(T);
@@ -2489,6 +2510,15 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
     const int d0 = blockIdx.x * UPM_COLS;
     const int tk = tsum_token<P>(lane);
     const bool owner = lane == tsum_lane<P>(tk) && tk < T;
+    constexpr int row_bytes = LR / 32 * Q8B;
+    constexpr int vecs = UPM_COLS * row_bytes / 16;
+    __shared__ uint4 weight[VEC ? HC * vecs : 1];
+    if constexpr (VEC) {
+        for (int j = t; j < HC * vecs; j += THREADS) {
+            const auto* first = m.a[0].q8_up + (size_t) ((j / vecs) * N + d0) * row_bytes;
+            weight[j] = reinterpret_cast<const uint4*>(first)[j % vecs];
+        }
+    }
     // PF: every row's weights in registers before the part / lo phase (its latency hides the weight read)
     uint32_t pq[PF ? RPW8 : 1][Q8_UPS];
     float pd[PF ? RPW8 : 1][Q8_UPS];
@@ -2544,7 +2574,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
     for (int qq = 0; qq < RPW8; ++qq) {
         const int r = warp + qq * WARPS;
         const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-        const uint8_t* row = m.a[0].q8_up + (size_t) i * (LR / 32) * Q8B;
+        const uint8_t* row = VEC ? reinterpret_cast<const uint8_t*>(weight) + (size_t) r * row_bytes :
+                                  m.a[0].q8_up + (size_t) i * row_bytes;
         float4 w[Q8_UPS];
 #pragma unroll
         for (int s = 0; s < Q8_UPS; ++s) {
@@ -2603,10 +2634,44 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
     if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);   // S26 STRATA_QFUSE
 }
 
+static bool gr_vec_q8(const GrMulti& m) {
+#if defined(__HIPCC__)
+    (void) m;
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_P100_GR_Q8_VEC");
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    if (!enabled || (reinterpret_cast<uintptr_t>(m.a[0].q8_down) & 15) ||
+        (reinterpret_cast<uintptr_t>(m.a[0].q8_up) & 15)) return false;
+    static thread_local int current = -1;
+    static thread_local bool sm60 = false;
+    int dev;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (dev != current) {
+        int major = 0, minor = 0;
+        sm60 = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+               cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+               major == 6 && minor == 0;
+        current = dev;
+    }
+    return sm60;
+#endif
+}
+
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
     static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+    if constexpr (N == 2560 && HC == 4 && LR == 320 && T >= 2 && T <= 5) {
+        if (ts && gr_vec_q8(m)) {
+            gr_down_q8_fast_kernel<T, 4, false, true><<<dim3(Q8_RG + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+            gr_up_q8_fast_kernel<T, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+            return;
+        }
+    }
     static const bool pfs = [] { const char* v = std::getenv("STRATA_GR_Q8_PFS"); return v != nullptr && std::atoi(v) != 0; }();
     if (ts && pfs) gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else if (ts) gr_down_q8_fast_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
