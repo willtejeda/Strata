@@ -520,6 +520,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
   endif()
 
+  if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60 AND NOT STRATA_HIP_GFX906)
+    option(STRATA_INKLING "Build the isolated Inkling 2 Mini sm_60 text engine" OFF)
+    if(STRATA_INKLING)
+      add_executable(strata-inkling src/inkling/engine.cu src/inkling/attention.cu
+                    src/inkling/moe.cu src/inkling/pack.cpp)
+      set_target_properties(strata-inkling PROPERTIES CUDA_ARCHITECTURES 60 CUDA_STANDARD 17)
+      target_link_libraries(strata-inkling PRIVATE strata_artifact
+                            ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+    endif()
+  endif()
+
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
   # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
   add_executable(strata-q36ref src/qwen35/q36ref.cu)
