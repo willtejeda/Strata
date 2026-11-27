@@ -2837,6 +2837,65 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
     if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
+#if !defined(__HIPCC__)
+template<bool SwiGLU>
+__global__ void p100_had128_q8_1_kernel(const float* x, const float* up, float* y, int width,
+                                      const float* signs, block_q8_1* q, float scale) {
+    __shared__ float across_warps[2][128];
+    const int t = threadIdx.x, col = 128 * blockIdx.x + t;
+    const int i = width * blockIdx.y + col;
+    float v = x[i];
+    if constexpr (SwiGLU) v = __fmul_rn(v / (1.0f + __expf(-v)), up[i]);
+    if (signs) v *= signs[col];
+#pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+        const float peer = __shfl_xor_sync(0xffffffffu, v, step);
+        v = (t & step) ? peer - v : v + peer;
+    }
+    across_warps[0][t] = v;
+    __syncthreads();
+    const float peer32 = across_warps[0][t ^ 32];
+    v = (t & 32) ? peer32 - v : v + peer32;
+    across_warps[1][t] = v;
+    __syncthreads();
+    const float peer64 = across_warps[1][t ^ 64];
+    v = __fmul_rn((t & 64) ? peer64 - v : v + peer64, scale);
+    if (y) y[i] = v;
+    q8_1_store(v, q, i);
+}
+
+bool p100_had128_enabled(int64_t rows, int64_t width, int block) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_P100_HAD_Q8_FUSE");
+        return e && std::atoi(e) != 0;
+    }();
+    if (!enabled || block != 128 || width <= 0 || width % block != 0 ||
+        rows <= 0 || rows > 160 || width > INT32_MAX / rows) return false;
+    static std::atomic<int> sm60[64]{};  // device-specific, shared by target and peer workers
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int state = sm60[dev].load(std::memory_order_relaxed);
+    if (!state) {
+        int major = 0, minor = -1;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        state = major == 6 && minor == 0 ? 2 : 1;
+        sm60[dev].store(state, std::memory_order_relaxed);
+    }
+    return state == 2;
+}
+
+template<bool SwiGLU>
+bool launch_p100_had128(const float* x, const float* up, float* y, int64_t rows, int64_t width, int block,
+                       const float* signs, block_q8_1* q, cudaStream_t s) {
+    if (!p100_had128_enabled(rows, width, block)) return false;
+    p100_had128_q8_1_kernel<SwiGLU><<<dim3((unsigned) (width / 128), (unsigned) rows), 128, 0, s>>>(
+        x, up, y, (int) width, signs, q, 1.0f / std::sqrt(128.0f));
+    check("p100_had128_q8_1");
+    return true;
+}
+#endif
+
 __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -5449,6 +5508,13 @@ void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, int bl
     check("hadamard_rows");
 }
 
+#if !defined(__HIPCC__)
+bool p100_hadamard_q8_1(const float* x, float* y, int64_t rows, int64_t width, int block, const float* signs,
+                      void* q, void* stream) {
+    return launch_p100_had128<false>(x, nullptr, y, rows, width, block, signs, (block_q8_1*) q, (cudaStream_t) stream);
+}
+#endif
+
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, const float* signs, void* stream) {
     if (rows <= 0) return;
     if (!hadamard_block_ok(block, width)) hadamard_bad_block("hadamard_rows_f16", block, width);
@@ -6637,7 +6703,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool sw_v1 = v1;
 #endif
-    // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
+    // APR: folded down weights take the Hadamard-rotated activation.
+#if !defined(__HIPCC__)
+    if (L.had_block > 0 && launch_p100_had128<true>(gate, up, h, cap_entries, L.n_ff, L.had_block, L.d_signs, hq, s)) {
+        h_ready = true;
+    } else
+#endif
     if (sw_v1 || L.had_block > 0) {
         h_ready = true;   // p100k: the FP16 down rows read h (rotated where folded)
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);

@@ -161,6 +161,12 @@ void native_expert_set_mode(int mode, int phase);
 /// hadamard_rotate.  The f16 form rotates in place, computing in float.
 void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, int block, const float* signs, void* stream);
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, const float* signs, void* stream);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+/// Sm60 folded decode input; y may be null if only the packed q8_1 rows are needed.
+/// Returns false without launching if the shape, architecture or switch is unsupported.
+bool p100_hadamard_q8_1(const float* x, float* y, int64_t rows, int64_t width, int block, const float* signs,
+                      void* q, void* stream);
+#endif
 /// A device copy (on the current device) of the host sign vector `host` of `width` signs, made on first use and
 /// kept for the process.  Call it at setup, not inside a CUDA graph capture.  nullptr for a nullptr `host`.
 const float* hadamard_device_signs(const float* host, int width);

@@ -1673,6 +1673,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
 #endif
         };
+        // The side branch's IL image is only needed by its q8_1 projection. The main branch can still build
+        // that image lazily on cs if one of its own projections needs it.
+        auto side_needs_il = [&](const WeightRef* w, int n_out) {
+            if (!g_mmvq_il() || !strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) return false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            static const bool fuse = [] {
+                const char* e = std::getenv("STRATA_P100_HAD_Q8_FUSE");
+                return e && std::atoi(e) != 0;
+            }();
+            if (fuse && f16_ready && strata::kernels::p100_mmvq_f16_supported(w->native_type, w->native_data,
+                                                                            (int) N, n_out, n, p100_scr_)) return false;
+#endif
+            return true;
+        };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
             if (f16_ready && strata::kernels::p100_mmvq_f16(w->native_type, w->native_data, out, n_in, n_out, n, p100_scr_, cs)) return;
             if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
@@ -1718,7 +1732,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
                     // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
-                    const bool g_il = g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV);
+                    const bool g_il = side_needs_il(wg, (int) ZV);
                     if (g_il && !il_ready && n >= 2) {
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
@@ -1964,8 +1978,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
                 // split with norm and RoPE, the rotation
-                const bool q_il = side_proj && g_mmvq_il() &&
-                                  strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
+                const bool q_il = side_proj && side_needs_il(wq, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
                     if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
                     else if (f16_ready && strata::kernels::p100_mmvq_f16(wq->native_type, wq->native_data, qfull_ + tb * NH * 2 * HD,
@@ -2363,8 +2376,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // always rewrites it from the rotated rows (same stream, after the shared expert has read it).
             const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
             if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
-                hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
-                quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+                float* rotated = nat_xr_ + (size_t) tb * N;
+                void* packed = nat_xq_ + (size_t) tb * (N / 32) * 36;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const bool folded = p100_hadamard_q8_1(xm, rotated, n, N, f.had_block, had_sx_, packed, cs);
+#else
+                constexpr bool folded = false;
+#endif
+                if (!folded) {
+                    hadamard_rows(xm, rotated, n, N, f.had_block, had_sx_, cs);
+                    quantize_q8_1_rows(rotated, n, N, packed, cs);
+                }
             } else if (!qdedup && !q8_ffn) {
                 quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             }

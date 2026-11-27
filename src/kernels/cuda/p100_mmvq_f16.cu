@@ -894,14 +894,19 @@ bool p100_mmvq_f16_prep(const float* x, int n_in, int ncols, void* scratch, std:
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+bool p100_mmvq_f16_supported(int ggml_type, const void* weights, int n_in, int n_out, int ncols, const void* scratch) {
+    if (ggml_type != 13 && ggml_type != 14) return false;          // Q5_K, Q6_K
+    if (!scratch || !weights || ncols < 1 || ncols > 12 || n_out < 16 || n_in <= 0 || n_in % 512 != 0) return false;
+    // One column: only the big Q6_K heads. The small projections stay on the q8_1 kernels.
+    if (ncols == 1 && (ggml_type != 14 || n_out < 32768)) return false;
+    if (ggml_type == 13)
+        return (reinterpret_cast<std::uintptr_t>(weights) | reinterpret_cast<std::uintptr_t>(scratch)) % 16 == 0;
+    return reinterpret_cast<std::uintptr_t>(weights) % 4 == 0;
+}
+
 bool p100_mmvq_f16(int ggml_type, const void* weights, float* y, int n_in, int n_out, int ncols, const void* scratch,
                    void* stream) {
-    if (ggml_type != 13 && ggml_type != 14) return false;          // Q5_K, Q6_K
-    if (!scratch || ncols < 1 || ncols > 12 || n_out < 16 || n_in % 512 != 0) return false;
-    // one column: only the big Q6_K heads (the MTP draft head, 106k rows: 1.11 -> ~0.45 ms on a P100); the small Q5_K / Q6_K
-    // projections stay on the q8_1 kernels at one column, where those were measured as fast or faster
-    if (ncols == 1 && (ggml_type != 14 || n_out < 32768)) return false;
-    if (reinterpret_cast<std::uintptr_t>(weights) % 4 != 0) return false;
+    if (!p100_mmvq_f16_supported(ggml_type, weights, n_in, n_out, ncols, scratch)) return false;
     int dev = 0;
     cudaGetDevice(&dev);
     const int nw = (n_in + MMVQ_F16_WIN - 1) / MMVQ_F16_WIN;
