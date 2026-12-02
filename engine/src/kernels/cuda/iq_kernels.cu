@@ -3081,6 +3081,65 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
     if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
+#if !defined(__HIPCC__)
+template<bool SwiGLU>
+__global__ void p100_had128_q8_1_kernel(const float* x, const float* up, float* y, int width,
+                                      const float* signs, block_q8_1* q, float scale) {
+    __shared__ float across_warps[2][128];
+    const int t = threadIdx.x, col = 128 * blockIdx.x + t;
+    const int i = width * blockIdx.y + col;
+    float v = x[i];
+    if constexpr (SwiGLU) v = __fmul_rn(v / (1.0f + __expf(-v)), up[i]);
+    if (signs) v *= signs[col];
+#pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+        const float peer = __shfl_xor_sync(0xffffffffu, v, step);
+        v = (t & step) ? peer - v : v + peer;
+    }
+    across_warps[0][t] = v;
+    __syncthreads();
+    const float peer32 = across_warps[0][t ^ 32];
+    v = (t & 32) ? peer32 - v : v + peer32;
+    across_warps[1][t] = v;
+    __syncthreads();
+    const float peer64 = across_warps[1][t ^ 64];
+    v = __fmul_rn((t & 64) ? peer64 - v : v + peer64, scale);
+    if (y) y[i] = v;
+    q8_1_store(v, q, i);
+}
+
+bool p100_had128_enabled(int64_t rows, int64_t width, int block) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_P100_HAD_Q8_FUSE");
+        return e && std::atoi(e) != 0;
+    }();
+    if (!enabled || block != 128 || width <= 0 || width % block != 0 ||
+        rows <= 0 || rows > 160 || width > INT32_MAX / rows) return false;
+    static std::atomic<int> sm60[64]{};  // device-specific, shared by target and peer workers
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int state = sm60[dev].load(std::memory_order_relaxed);
+    if (!state) {
+        int major = 0, minor = -1;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        state = major == 6 && minor == 0 ? 2 : 1;
+        sm60[dev].store(state, std::memory_order_relaxed);
+    }
+    return state == 2;
+}
+
+template<bool SwiGLU>
+bool launch_p100_had128(const float* x, const float* up, float* y, int64_t rows, int64_t width, int block,
+                       const float* signs, block_q8_1* q, cudaStream_t s) {
+    if (!p100_had128_enabled(rows, width, block)) return false;
+    p100_had128_q8_1_kernel<SwiGLU><<<dim3((unsigned) (width / 128), (unsigned) rows), 128, 0, s>>>(
+        x, up, y, (int) width, signs, q, 1.0f / std::sqrt(128.0f));
+    check("p100_had128_q8_1");
+    return true;
+}
+#endif
+
 __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -5773,6 +5832,13 @@ void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, int bl
     check("hadamard_rows");
 }
 
+#if !defined(__HIPCC__)
+bool p100_hadamard_q8_1(const float* x, float* y, int64_t rows, int64_t width, int block, const float* signs,
+                      void* q, void* stream) {
+    return launch_p100_had128<false>(x, nullptr, y, rows, width, block, signs, (block_q8_1*) q, (cudaStream_t) stream);
+}
+#endif
+
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, const float* signs, void* stream) {
     if (rows <= 0) return;
     if (!hadamard_block_ok(block, width)) hadamard_bad_block("hadamard_rows_f16", block, width);
@@ -7082,10 +7148,23 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
     return gu || down;
 }
 
+// p100k: FP16 trellis decode rows (defined with the kernels below)
+bool p100_dec_gu(const NativeExpertLayout& L, unsigned gy, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                 const int32_t* n_groups, const int32_t* ent_tok, const float* xf, float* gate, float* up);
+bool p100_dec_down(const NativeExpertLayout& L, unsigned gy, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                   const int32_t* n_groups, const int32_t* ent_dst, const float* h, float* out);
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
+    native_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                          x_q8_1, scratch, out, stream, grid_groups, nullptr);
+}
+
+void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                           const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
+                           int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
+                           int64_t grid_groups, const float* x_f32) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
@@ -7110,6 +7189,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
+    bool h_ready = false;
 #if !STRATA_EXPERT_NIBBLE_BUILT
     if (L.gu_nib) {   // STRATA_EXPERT_NIBBLE's slots: the switch is refused at start in a build without the kernels
         std::fprintf(stderr, "native_expert_grouped: 4-bit gate/up slots are not built into this engine\n");
@@ -7303,7 +7383,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                       n_groups, ent_tok, X, gate, up);
     else
 #endif
-    if (!expdec_gu(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up))   // STRATA_EXPDEC=1
+    if (!(x_f32 && p100_dec_gu(L, ggu.y, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, gate, up)) &&   // p100k: FP16 trellis rows
+        !expdec_gu(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up))   // STRATA_EXPDEC=1
     switch (L.gu_type) {
 #define STRATA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         STRATA_GU_FMTS(STRATA_GU)
@@ -7315,6 +7396,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     check("native_expert_grouped/gu");
     if (g_exp_phase == 3) return;   // the bench: gate/up only
+    h_ready = false;
     const long long nh = (long long) cap_entries * L.n_ff;
 #if defined(STRATA_HIP_GFX906)
     // gfx906: the separate SwiGLU and q8_1 passes stay the default (the A/B baseline); the RDNA one-pass
@@ -7324,8 +7406,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool sw_v1 = v1;
 #endif
-    // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
+    // APR: folded down weights take the Hadamard-rotated activation.
+#if !defined(__HIPCC__)
+    if (L.had_block > 0 && launch_p100_had128<true>(gate, up, h, cap_entries, L.n_ff, L.had_block, L.d_signs, hq, s)) {
+        h_ready = true;
+    } else
+#endif
     if (sw_v1 || L.had_block > 0) {
+        h_ready = true;   // p100k: the FP16 down rows read h (rotated where folded)
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         if (L.had_block > 0)   // APR: the down weights are Hadamard-folded, so is their input (in place, every entry row)
             hadamard_rows(h, h, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
@@ -7399,7 +7487,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     } else
 #undef STRATA_D_AMD
 #endif
-    if (!expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out))   // STRATA_EXPDEC=1
+    if (!(h_ready && p100_dec_down(L, gd.y, s, grp_ptr, grp_start, n_groups, ent_dst, h, out)) &&   // p100k: FP16 trellis rows
+        !expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out))   // STRATA_EXPDEC=1
     switch (L.d_type) {
 #define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         STRATA_D_FMTS(STRATA_DOWN)
@@ -7407,6 +7496,348 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
+}
+
+
+// ================== p100k: grouped trellis expert GEMM for prompt processing on the Tesla P100 ==================
+// One launch covers every (expert, tile of rows) job of a layer instead of a dequantize + GEMM chain per expert (the
+// per-expert chain launched ~8 kernels per routed expert: ~150k launches for a 1.5k-token read, launch-bound on the
+// host CPU). Design from p100k llama.cpp's p60-moe-gemm.cu (ours, MIT): per 64-wide K step a block decodes its weight
+// tile into shared memory as half2 k-pairs and multiplies with HFMA2; here the tile decoder reads the trellis types
+// (TQK6 / TQK7, 128 values per block) with tq_states4 / tq_step, the values dq_tq writes (d * codebook in float, then
+// half). The activations are FP16 rows already sorted by expert (the layer's Xs / Hh), so jobs need no gather.
+namespace {
+constexpr int PG_BK = 64, PG_KP = PG_BK / 2, PG_NTH = 256;
+
+template <int TY, int BN, int BMT, bool GU>
+__global__ void __launch_bounds__(PG_NTH, 2) p100_moe_tq_kernel(const P100MoeJob* __restrict__ jobs, int K,
+                                                                 const half2* __restrict__ X, float* __restrict__ Y,
+                                                                 int64_t ldy) {
+    using blk_t = typename TqInfo<TY>::block_t;
+    __shared__ __align__(16) half2 AP[PG_KP][BMT];
+    __shared__ __align__(16) half2 BP[PG_KP][BN];
+    __shared__ uint32_t slut[2048];   // the FP16 codebook (8 KB), random lookups served from shared memory
+    const P100MoeJob jb = jobs[blockIdx.x];
+    if (jb.np <= 0) return;
+    {
+        const uint32_t* g = (const uint32_t*) tq_lut_f16;
+        for (int i = threadIdx.x; i < 2048; i += PG_NTH) slut[i] = g[i];
+        __syncthreads();
+    }
+    const int m0 = blockIdx.y * BMT;
+    constexpr int PPT = BN / 16, RPT = BMT / 16;
+    constexpr int TPP = PG_NTH / BN, KPT = PG_KP / TPP;
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int lr = tid >> 2, lp = tid & 3;
+    const int bpair = tid / TPP, bq = tid % TPP;
+    const int64_t row_blocks = K / 128;
+    float acc[RPT][PPT];
+#pragma unroll
+    for (int i = 0; i < RPT; i++)
+#pragma unroll
+        for (int j = 0; j < PPT; j++) acc[i][j] = 0.f;
+    for (int k0 = 0; k0 < K; k0 += PG_BK) {
+        const int kb = k0 / 128, lane = 4 * ((k0 % 128) / 64) + lp;
+#pragma unroll
+        for (int rr = 0; rr < BMT / 64; rr++) {
+            const int m = m0 + lr + 64 * rr;
+            const blk_t* rowp;
+            if constexpr (GU) {   // interleaved gate/up rows: 2r gate row r, 2r + 1 up row r
+                rowp = reinterpret_cast<const blk_t*>((m & 1) ? jb.w1 : jb.w0) + (int64_t) (m >> 1) * row_blocks;
+            } else {
+                rowp = reinterpret_cast<const blk_t*>(jb.w0) + (int64_t) m * row_blocks;
+            }
+            const blk_t* b = rowp + kb;
+            const float d = tq_h2f(STRATA_TQ_LD16(&b->d));
+            if constexpr (TY >= 147) {   // TQP (pair trellis, Gyro-Coder-L): 8 steps of 2 weights, the first pair (dq_tqp's values)
+                uint32_t s[8];
+                tqp_states8<TY>(b->qs, lane, s);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t pa = slut[((s[i] & TQ_STATE_MASK) * 0x9e3779b1u) >> 21];
+                    AP[8 * lp + i][lr + 64 * rr] = __floats2half2_rn(d * tq_h2f(pa & 0xFFFFu), d * tq_h2f(pa >> 16));
+                }
+            } else {
+                uint32_t s[4];
+                tq_states4<TY>(b->qs, lane, s);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t x = (s[i] & TQ_STATE_MASK) * 0x9e3779b1u;
+                    const uint32_t pa = slut[x >> 21], pb = slut[(x >> 10) & 2047u];
+                    AP[8 * lp + 2 * i][lr + 64 * rr] = __floats2half2_rn(d * tq_h2f(pa & 0xFFFFu), d * tq_h2f(pa >> 16));
+                    AP[8 * lp + 2 * i + 1][lr + 64 * rr] = __floats2half2_rn(d * tq_h2f(pb & 0xFFFFu), d * tq_h2f(pb >> 16));
+                }
+            }
+        }
+        if (bpair < jb.np) {
+            const half2* src = X + (int64_t) (jb.p0 + bpair) * (K / 2) + k0 / 2 + KPT * bq;
+            half2 hv[KPT];
+            if constexpr (KPT % 4 == 0) {
+#pragma unroll
+                for (int e = 0; e < KPT; e += 4) *(uint4*) &hv[e] = *(const uint4*) (src + e);
+            } else {
+#pragma unroll
+                for (int e = 0; e < KPT; e += 2) *(uint2*) &hv[e] = *(const uint2*) (src + e);
+            }
+#pragma unroll
+            for (int e = 0; e < KPT; e++) BP[KPT * bq + e][bpair] = hv[e];
+        } else {
+#pragma unroll
+            for (int e = 0; e < KPT; e++) BP[KPT * bq + e][bpair] = __float2half2_rn(0.f);
+        }
+        __syncthreads();
+        half2 h[RPT][PPT];
+#pragma unroll
+        for (int i = 0; i < RPT; i++)
+#pragma unroll
+            for (int j = 0; j < PPT; j++) h[i][j] = __float2half2_rn(0.f);
+#pragma unroll 8
+        for (int kp = 0; kp < PG_KP; kp++) {
+            half2 ah[RPT];
+#pragma unroll
+            for (int i = 0; i < RPT; i += 4) *(uint4*) &ah[i] = *(const uint4*) &AP[kp][RPT * ty + i];
+            half2 bh[PPT];
+            if constexpr (PPT == 4) *(uint4*) bh = *(const uint4*) &BP[kp][4 * tx];
+            else if constexpr (PPT == 2) *(uint2*) bh = *(const uint2*) &BP[kp][2 * tx];
+            else bh[0] = BP[kp][tx];
+#pragma unroll
+            for (int i = 0; i < RPT; i++)
+#pragma unroll
+                for (int j = 0; j < PPT; j++) h[i][j] = __hfma2(ah[i], bh[j], h[i][j]);
+        }
+#pragma unroll
+        for (int i = 0; i < RPT; i++)
+#pragma unroll
+            for (int j = 0; j < PPT; j++) { const float2 f = __half22float2(h[i][j]); acc[i][j] += f.x + f.y; }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < PPT; j++) {
+        const int pp = PPT * tx + j;
+        if (pp < jb.np) {
+            float* o = Y + (int64_t) (jb.p0 + pp) * ldy + m0 + RPT * ty;
+#pragma unroll
+            for (int i = 0; i < RPT; i += 4) *(float4*) (o + i) = make_float4(acc[i][j], acc[i + 1][j], acc[i + 2][j], acc[i + 3][j]);
+        }
+    }
+}
+
+template <int TY, bool GU>
+void p100_moe_tq_launch(const P100MoeJob* jobs, int njobs, int bn, const void* X, int K, float* Y, int64_t ldy, int M,
+                        cudaStream_t s) {
+    const int bmt = bn == 64 && M % 128 == 0 ? 128 : 64;
+    const dim3 grid((unsigned) njobs, (unsigned) (M / bmt));
+    const auto* xh = static_cast<const half2*>(X);
+    if (bn == 64 && bmt == 128) p100_moe_tq_kernel<TY, 64, 128, GU><<<grid, PG_NTH, 0, s>>>(jobs, K, xh, Y, ldy);
+    else if (bn == 64) p100_moe_tq_kernel<TY, 64, 64, GU><<<grid, PG_NTH, 0, s>>>(jobs, K, xh, Y, ldy);
+    else if (bn == 32) p100_moe_tq_kernel<TY, 32, 64, GU><<<grid, PG_NTH, 0, s>>>(jobs, K, xh, Y, ldy);
+    else p100_moe_tq_kernel<TY, 16, 64, GU><<<grid, PG_NTH, 0, s>>>(jobs, K, xh, Y, ldy);
+}
+}  // namespace
+
+namespace {
+// ---- p100k decode experts (the verify windows): FP16 trellis rows against the float inputs the folded layers already
+// hold (the rotated x rows for gate/up, the rotated h rows for down), instead of q8_1 inputs and emulated dp4a. A row
+// is 8 lanes (32 rows a 256-thread block, as row_dot_160_sub8); lane t decodes lane t of every 128-value block of the
+// row (16 values: tq_states4 + 4 steps through the FP16 codebook, staged in shared memory) and runs one 8-HFMA2 chain
+// per block and entry, folded into an FP32 sum per block.
+// the step's 4 weights as two half2: the codebook pairs (already half2) times the block scale, one HMUL2 each (no
+// FP16 <-> FP32 conversions: those are low-rate instructions on Pascal)
+__device__ __forceinline__ void p100_tq_lane16(const uint32_t* __restrict__ slut, uint32_t s, half2 hd, half2& w0, half2& w1) {
+    const uint32_t x = (s & TQ_STATE_MASK) * 0x9e3779b1u;
+    uint32_t pa = slut[x >> 21], pb = slut[(x >> 10) & 2047u];
+    w0 = __hmul2(*reinterpret_cast<half2*>(&pa), hd);
+    w1 = __hmul2(*reinterpret_cast<half2*>(&pb), hd);
+}
+__device__ __forceinline__ void p100_stage_lut(uint32_t* slut) {
+    const uint32_t* g = (const uint32_t*) tq_lut_f16;
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x) slut[i] = g[i];
+    __syncthreads();
+}
+template<int TY, int NC>
+__device__ __forceinline__ void p100_row_dot_f16(const uint32_t* __restrict__ slut, const uint8_t* __restrict__ row, int nblk,
+                                                 const __half* const (&xr)[NC], int n, int t, float (&s)[NC]) {
+    using blk_t = typename TqInfo<TY>::block_t;
+    const blk_t* b = reinterpret_cast<const blk_t*>(row);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+    for (int kb = 0; kb < nblk; ++kb) {
+        const unsigned short dbits = (unsigned short) STRATA_TQ_LD16(&b[kb].d);
+        const half2 hd = __half2half2(*reinterpret_cast<const __half*>(&dbits));
+        uint32_t st[4];
+        tq_states4<TY>(b[kb].qs, t, st);
+        half2 w[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) p100_tq_lane16(slut, st[i], hd, w[2 * i], w[2 * i + 1]);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < n) {
+                half2 x[8];
+                const uint4* xp = reinterpret_cast<const uint4*>(xr[c] + kb * 128 + 16 * t);
+                *reinterpret_cast<uint4*>(&x[0]) = xp[0];
+                *reinterpret_cast<uint4*>(&x[4]) = xp[1];
+                half2 h = __float2half2_rn(0.0f);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) h = __hfma2(w[i], x[i], h);
+                const float2 f = __half22float2(h);
+                s[c] += f.x + f.y;
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+}
+
+// stage up to 4 entries' input rows (K floats each, 16-byte aligned) into shared memory as half, once per block
+__device__ __forceinline__ void p100_stage_x(__half* xs, const float* const (&src)[4], int n, int K) {
+    const int k2 = K / 2;
+    for (int i = threadIdx.x; i < n * k2; i += blockDim.x) {
+        const int c = i / k2, j = i - c * k2;
+        const float2 v = reinterpret_cast<const float2*>(src[c])[j];
+        reinterpret_cast<half2*>(xs + (size_t) c * K)[j] = __floats2half2_rn(v.x, v.y);
+    }
+}
+template<int TG>
+__global__ void __launch_bounds__(256) p100_gu_dec_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                                          const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                                                          const float* __restrict__ xf, NativeExpertLayout L, float* __restrict__ gate,
+                                                          float* __restrict__ up) {
+    __shared__ uint32_t slut[2048];
+    __shared__ __align__(16) __half xs[4 * 2560];
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng || L.n_embd > 2560) return;
+    p100_stage_lut(slut);
+    const int t = threadIdx.x & 7, row = blockIdx.x * 32 + (threadIdx.x >> 3);
+    const bool live = row < 2 * L.n_ff;
+    const bool is_up = row >= L.n_ff;
+    const int r = is_up ? row - (int) L.n_ff : row;
+    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) (live ? r : 0) * L.gu_row;
+    float* dst = is_up ? up : gate;
+    const int K = (int) L.n_embd, nblk = K / 128;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += 4) {
+            const int n = min(4, e1 - e);
+            const float* const src[4] = { xf + (size_t) ent_tok[e] * K, xf + (size_t) ent_tok[e + (n > 1)] * K,
+                                          xf + (size_t) ent_tok[e + (n > 2 ? 2 : 0)] * K, xf + (size_t) ent_tok[e + (n > 3 ? 3 : 0)] * K };
+            __syncthreads();
+            p100_stage_x(xs, src, n, K);
+            __syncthreads();
+            const __half* const xr[4] = { xs, xs + K, xs + 2 * K, xs + 3 * K };
+            float s4[4];
+            p100_row_dot_f16<TG, 4>(slut, wr, nblk, xr, n, t, s4);
+            if (live && t < n) dst[(size_t) (e + t) * L.n_ff + r] = s4[t];
+        }
+    }
+}
+
+template<int TD>
+__global__ void __launch_bounds__(256) p100_down_dec_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                                            const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+                                                            const float* __restrict__ h, NativeExpertLayout L, float* __restrict__ out) {
+    __shared__ uint32_t slut[2048];
+    __shared__ __align__(16) __half xs[4 * 1024];
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng || L.n_ff > 1024) return;
+    p100_stage_lut(slut);
+    const int t = threadIdx.x & 7, row = blockIdx.x * 32 + (threadIdx.x >> 3);
+    const bool live = row < L.n_embd;
+    const int K = (int) L.n_ff, nblk = K / 128;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) (live ? row : 0) * L.d_row;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += 4) {
+            const int n = min(4, e1 - e);
+            const float* const src[4] = { h + (size_t) e * K, h + (size_t) (e + (n > 1)) * K,
+                                          h + (size_t) (e + (n > 2 ? 2 : 0)) * K, h + (size_t) (e + (n > 3 ? 3 : 0)) * K };
+            __syncthreads();
+            p100_stage_x(xs, src, n, K);
+            __syncthreads();
+            const __half* const xr[4] = { xs, xs + K, xs + 2 * K, xs + 3 * K };
+            float s4[4];
+            p100_row_dot_f16<TD, 4>(slut, wr, nblk, xr, n, t, s4);
+            if (live && t < n) out[(size_t) ent_dst[e + t] * L.n_embd + row] = s4[t];
+        }
+    }
+}
+}  // namespace
+
+bool p100_dec_f16_on() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool on = [] {
+        // opt-in (research): slower than the tuned q8_1 decode rows on Gyro-S (A B B A: 48.1 -> 43.1 tok/s with half2 weights
+        // and FP16 inputs staged once per block; 41 in the first version): most expert groups hold one entry in a verify window,
+        // so a block pays the codebook and input staging for one dot product per row
+        const char* e = std::getenv("STRATA_P100_DEC_F16");
+        if (!(e && e[0] == '1')) return false;
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        const bool v = major == 6 && minor == 0;
+        if (v) std::fprintf(stderr, "experts: trellis rows in FP16 in the verify windows (STRATA_P100_DEC_F16=1, research)\n");
+        return v;
+    }();
+    return on;
+#endif
+}
+
+// STRATA_P100_DEC_GY: at most this many block rows of expert groups (each block loops over its groups), so a block's
+// staged codebook serves several groups (default 8)
+unsigned p100_dec_gy(unsigned gy) {
+    static const unsigned cap = [] { const char* e = std::getenv("STRATA_P100_DEC_GY"); return e ? (unsigned) std::max(1, std::atoi(e)) : 8u; }();
+    return std::min(gy, cap);
+}
+bool p100_dec_gu(const NativeExpertLayout& L, unsigned gy, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                 const int32_t* n_groups, const int32_t* ent_tok, const float* xf, float* gate, float* up) {
+#if defined(__HIPCC__)
+    return false;
+#else
+    if (L.gu_type != 145 || L.n_embd % 128 != 0 || L.tail_off || L.gu_nib || (2 * L.n_ff) % 32 != 0 || !p100_dec_f16_on()) return false;
+    p100_gu_dec_kernel<145><<<dim3((unsigned) (2 * L.n_ff / 32), p100_dec_gy(gy)), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xf, L, gate, up);
+    return true;
+#endif
+}
+bool p100_dec_down(const NativeExpertLayout& L, unsigned gy, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                   const int32_t* n_groups, const int32_t* ent_dst, const float* h, float* out) {
+#if defined(__HIPCC__)
+    return false;
+#else
+    if (L.d_type != 146 || L.n_ff % 128 != 0 || L.tail_off || L.n_embd % 32 != 0 || !p100_dec_f16_on()) return false;
+    p100_down_dec_kernel<146><<<dim3((unsigned) (L.n_embd / 32), p100_dec_gy(gy)), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, out);
+    return true;
+#endif
+}
+
+bool p100_moe_tq_supported(int type, int K, int M) {
+#if defined(__HIPCC__)
+    return false;
+#else
+    return (type == 145 || type == 146 || type == 147 || type == 148 || type == 149) && K % 128 == 0 && M % 64 == 0 && K > 0 && M > 0;
+#endif
+}
+
+bool p100_moe_tq_gemm(int type, const P100MoeJob* jobs_dev, int njobs, int bn, const void* X, int K, float* Y,
+                      int64_t ldy, int M, bool gate_up, void* stream) {
+#if defined(__HIPCC__)
+    return false;
+#else
+    if (!p100_moe_tq_supported(type, K, M) || njobs <= 0 || (bn != 16 && bn != 32 && bn != 64)) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (type) {
+#define STRATA_PTQ(T) case T: if (gate_up) p100_moe_tq_launch<T, true>(jobs_dev, njobs, bn, X, K, Y, ldy, M, s); \
+                              else p100_moe_tq_launch<T, false>(jobs_dev, njobs, bn, X, K, Y, ldy, M, s); break;
+        STRATA_PTQ(145) STRATA_PTQ(146) STRATA_PTQ(147) STRATA_PTQ(148) STRATA_PTQ(149)
+#undef STRATA_PTQ
+        default: return false;
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
+#endif
 }
 
 }  // namespace strata::kernels

@@ -304,6 +304,42 @@ bool ple_copy_stream_on() {
 }  // namespace
 namespace strata::prefill {
 namespace {
+// p100k: STRATA_P100_MOE (default on for compute capability 6.0; 0 off): grouped trellis expert GEMM in prompt chunks
+bool p100_moe_on() {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    return false;
+#else
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_P100_MOE");
+        if (e && e[0] == '0') return false;
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        const bool v = major == 6 && minor == 0;
+        if (v) std::fprintf(stderr, "prefill: resident experts in grouped FP16 launches (Tesla P100; STRATA_P100_MOE=0 for the per-expert path)\n");
+        return v;
+    }();
+    return on;
+#endif
+}
+// a device buffer of at least n jobs on the current device (grown, never shrunk; prompt chunks run outside graph capture)
+strata::kernels::P100MoeJob* p100_moe_jobs(size_t n) {
+    static strata::kernels::P100MoeJob* buf[16] = {};
+    static size_t cap[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    if (cap[dev] < n) {
+        if (buf[dev]) { cudaDeviceSynchronize(); cudaFree(buf[dev]); }
+        buf[dev] = nullptr; cap[dev] = 0;
+        const size_t want = std::max<size_t>(n, 4096);
+        if (cudaMalloc((void**) &buf[dev], want * sizeof(strata::kernels::P100MoeJob)) != cudaSuccess) { buf[dev] = nullptr; return nullptr; }
+        cap[dev] = want;
+    }
+    return buf[dev];
+}
+}  // namespace
+namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
@@ -1409,6 +1445,17 @@ struct PeerPrefill {
     // APR (prism.hadamard): per layer, this device's copy of the down projection's sign vector (nullptr: identity or
     // not folded).  The gate/up input arrives already rotated (the primary sends its rotated copy, m.Xr).
     std::vector<const float*> had_sh;
+    // p100k (Tesla P100, an engine without MMQ): the peer computes its experts' rows with the grouped trellis kernels
+    // (p100_moe_tq_gemm, as the primary's resident experts) and sends one weighted FP16 sum per token back. It
+    // rotates its own gathered gate/up rows (had_sx), so a Hadamard-folded pack works too.
+    bool p100 = false;
+    std::vector<const float*> had_sx;
+    uint16_t* mixed_h = nullptr;   // the layer's FP16 activations on the peer (T_max x N)
+    uint16_t* Xs_g = nullptr;      // a group's gathered gate/up rows (G x N)
+    uint16_t* H16_g = nullptr;     // a group's SwiGLU output (G x n_ff)
+    strata::kernels::P100MoeJob* jobs = nullptr;        // on the peer
+    strata::kernels::P100MoeJob* host_jobs = nullptr;   // mapped, portable: written at enqueue, copied up on the peer's stream
+    size_t jobs_cap = 0;
     std::vector<void*> owned;
     int64_t layers = 0, experts = 0, rows = 0, over_cap = 0;   // stats
     ~PeerPrefill() {
@@ -1444,6 +1491,7 @@ struct PeerPrefill {
         if (host_x16) cudaFreeHost(host_x16);
         if (host_sum16) cudaFreeHost(host_sum16);
         if (host_adds) cudaFreeHost(host_adds);
+        if (host_jobs) cudaFreeHost(host_jobs);
     }
 };
 
@@ -3203,9 +3251,13 @@ namespace {
 void peer_had_signs(PeerPrefill& P) {
     const auto& lay = strata::kernels::cpu::expert_layout();
     P.had_sh.assign(lay.native ? lay.fmt.size() : 0, nullptr);
-    for (size_t l = 0; l < P.had_sh.size(); ++l)
+    P.had_sx.assign(P.had_sh.size(), nullptr);
+    for (size_t l = 0; l < P.had_sh.size(); ++l) {
         if (lay.fmt[l].had_d)
             P.had_sh[l] = strata::kernels::hadamard_device_signs(lay.fmt[l].d_signs, (int) lay.fmt[l].n_ff);
+        if (P.p100 && lay.fmt[l].had_gu)
+            P.had_sx[l] = strata::kernels::hadamard_device_signs(lay.fmt[l].gu_signs, (int) lay.fmt[l].n_embd);
+    }
 }
 }  // namespace
 
@@ -3339,6 +3391,17 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     if (!peer->p2p() && !host_route_ok) { err = "prefill peer: the two GPUs cannot access each other (no P2P)"; return false; }
     const MmqPlan& mp = mmq_plan();
     const auto& lay = strata::kernels::cpu::expert_layout();
+    // Every layer must have an expert format supported by the P100 grouped kernels.
+    const bool p100 = [&] {
+        const char* v = std::getenv("STRATA_PF_PEER_P100");
+        if ((v != nullptr && std::atoi(v) == 0) || !p100_moe_on() || !lay.native || lay.fmt.empty()) return false;
+        for (const auto& f : lay.fmt)
+            if (f.tail_off || f.n_ff != kFF || f.n_embd != N || !strata::kernels::p100_moe_tq_supported(f.gu_type, (int) N, (int) kFF2) ||
+                !strata::kernels::p100_moe_tq_supported(f.d_type, (int) kFF, (int) N))
+                return false;
+        return true;
+    }();
+    if (p100 && !host_route_ok) { err = "prefill peer: P100 grouped kernels require the host route"; return false; }
     const int64_t n_layers_p = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
     bool any_peer_i8 = false, any_peer_layer = false, all_peer_layers = n_layers_p > 0;
     for (int64_t l = 0; l < n_layers_p; ++l) {
@@ -3353,7 +3416,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         if (ok_l) any_peer_layer = true;
         else all_peer_layers = false;
     }
-    if (!any_peer_layer) {
+    if (!p100 && !any_peer_layer) {
 #if defined(STRATA_PF_OWN_ONLY)
         err = "prefill peer: no layer supports peer int8 or WMMA prompt kernels";
 #else
@@ -3365,14 +3428,15 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         for (const auto& f : lay.fmt)
             if (lay.native && f.tail_off) { err = "prefill peer: not for NVFP4 experts yet"; return false; }
     }
-    if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: the peer's MMQ share does not rotate; declined
+    if (!p100 && strata::kernels::cpu::hadamard_spec().any()) {   // APR: the peer's MMQ share does not rotate; declined
         std::fprintf(stderr, "strata: prefill peer: not used for a Hadamard-folded (APR) pack\n");
         m.pp.reset();
         return true;
     }
     auto pp = std::make_unique<PeerPrefill>();
     pp->peer = peer;
-    pp->p2p = peer->p2p();
+    pp->p100 = p100;
+    pp->p2p = p100 ? false : peer->p2p();   // p100k: the mapped host route (GPU-to-GPU copies are not used on these boxes)
     pp->T_max = m.T_max;
     pp->cap_rows = std::max<int64_t>(1, std::min<int64_t>(cap_rows, m.T_max * K));
     const int64_t R = pp->cap_rows;
@@ -3412,23 +3476,32 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         const char* v = std::getenv("STRATA_PF_PEER_COMPACT");
         pp->compact = (v == nullptr || std::atoi(v) != 0) || !pp->p2p;   // the layer-sized path copies over P2P only
     }
+    if (pp->p100) pp->compact = true;
     if (pp->compact) {
         pp->cap_rows = m.T_max * K;   // no row cap: only the row tables grow with it
         pp->G = m.T_max;              // one expert never has more rows than the chunk has tokens
         const int64_t Gr = pp->G;
+        if (pp->p100) {
+            pp->mixed_h = (uint16_t*) take((size_t) m.T_max * N * 2);
+            pp->Xs_g = (uint16_t*) take((size_t) Gr * N * 2);
+            pp->H16_g = (uint16_t*) take((size_t) Gr * kFF * 2);
+            pp->jobs_cap = 2 * ((size_t) (m.T_max * K) / 16 + 2 * NE + 64);   // gate/up and down: <= rows / 16 + one per expert, each
+            pp->jobs = (strata::kernels::P100MoeJob*) take(pp->jobs_cap * sizeof(strata::kernels::P100MoeJob));
+        } else {
 #if defined(STRATA_PF_OWN_ONLY)
-        const bool need_mmq_peer_bufs = pf_wmma() && mp.any;
+            const bool need_mmq_peer_bufs = pf_wmma() && mp.any;
 #else
-        const bool need_mmq_peer_bufs = mp.any;
+            const bool need_mmq_peer_bufs = mp.any;
 #endif
-        if (need_mmq_peer_bufs) {
-            pp->Xq_g = take(std::max<size_t>(mmq::q8_bytes(Gr, N), pf_wmma() ? (size_t) Gr * (size_t) N * sizeof(uint16_t) : (size_t) 0));
-            pp->Hq_g = take(mmq::q8_bytes(Gr, kFF));
-            pp->H_g = (float*) take((size_t) Gr * kFF * 4);
-        }
-        if (any_peer_i8) {
-            pp->fr_xq = take((size_t) m.T_max * (size_t) (N / 32) * 36);
-            pp->i8_rec = (uint8_t*) take(strata::prefill::i8grp::kRecBytes);
+            if (need_mmq_peer_bufs) {
+                pp->Xq_g = take(std::max<size_t>(mmq::q8_bytes(Gr, N), pf_wmma() ? (size_t) Gr * (size_t) N * sizeof(uint16_t) : (size_t) 0));
+                pp->Hq_g = take(mmq::q8_bytes(Gr, kFF));
+                pp->H_g = (float*) take((size_t) Gr * kFF * 4);
+            }
+            if (any_peer_i8) {
+                pp->fr_xq = take((size_t) m.T_max * (size_t) (N / 32) * 36);
+                pp->i8_rec = (uint8_t*) take(strata::prefill::i8grp::kRecBytes);
+            }
         }
         pp->GU_g = (float*) take((size_t) Gr * kFF2 * 4);
         pp->Dm_b[0] = (float*) take((size_t) Gr * N * 4);
@@ -3440,7 +3513,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         // tokens or more in non-finite logits (also over the host route, STRATA_PEER_NO_P2P=1); with STRATA_PF_PEER_STREAM=0 the answers
         // were bit-identical to the build without the peer prompt path.
         const double ps_default = (kPfOwnOnlyBuild && any_peer_i8) ? 0.0 : 0.35;
-        pp->ps_frac = fs ? std::atof(fs) : ps_default;
+        pp->ps_frac = pp->p100 ? 0.0 : (fs ? std::atof(fs) : ps_default);
         if (pp->ps_frac > 0.0 && all_peer_layers && m.T_max >= stream_all_min()) {
             pp->RP = 48;
             if (const char* pr = std::getenv("STRATA_PF_PEER_RING"); pr != nullptr) pp->RP = std::atoi(pr);
@@ -3467,14 +3540,14 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     const int64_t Rt = pp->cap_rows;
     if (!pp->p2p && pp->compact) {
         const char* v = std::getenv("STRATA_PF_PEER_SUMS");
-        pp->sums = v == nullptr || std::atoi(v) != 0;
+        pp->sums = v == nullptr || std::atoi(v) != 0 || pp->p100;
     }
     if (pp->sums) {
         const char* v = std::getenv("STRATA_PF_PEER_F16");
-        pp->f16 = (v == nullptr || std::atoi(v) != 0) && N % 8 == 0;
+        pp->f16 = ((v == nullptr || std::atoi(v) != 0) && N % 8 == 0) || pp->p100;   // p100k: mixed_h comes over as FP16
         if (pp->f16) pp->sum16 = (uint16_t*) take((size_t) m.T_max * N * 2);
         const char* gv = std::getenv("STRATA_PF_PEER_GATHER");
-        pp->gather = gv == nullptr || std::atoi(gv) != 0;
+        pp->gather = gv == nullptr || std::atoi(gv) != 0 || pp->p100;
         if (pp->gather) {   // tokens and starts (<= 2 rows + 1 per group) and rows: <= 3 x the rows + 2 per expert
             pp->adds_cap = 3 * (size_t) Rt + 2 * NE + 64;
             pp->adds = (int32_t*) take(pp->adds_cap * 4);
@@ -3485,16 +3558,12 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         pp->pair = (int32_t*) take((size_t) Rt * 4);
     }
     pp->src = (int32_t*) take((size_t) Rt * 4);
-    const uint64_t ident_rows = mmq::mmq_ids_table_rows((uint64_t) Rt, (uint64_t) m.T_max);   // + the stream-k fixup's over-read
-    if (ident_rows == 0) ok = false;
-    pp->ident = (int32_t*) take((size_t) ident_rows * 4);
     pp->bounds = (int32_t*) take((size_t) (2 * (NE + NE / MMQ_GROUP + 2)) * 4);
-    if (mp.gu_max > 0) pp->grp_gu = (uint8_t*) take(MMQ_GROUP * mp.gu_max + MMQ_TAIL);
-    if (mp.d_max > 0) pp->grp_d = (uint8_t*) take(MMQ_GROUP * mp.d_max + MMQ_TAIL);
+    if (!pp->p100) {
+        if (mp.gu_max > 0) pp->grp_gu = (uint8_t*) take(MMQ_GROUP * mp.gu_max + MMQ_TAIL);
+        if (mp.d_max > 0) pp->grp_d = (uint8_t*) take(MMQ_GROUP * mp.d_max + MMQ_TAIL);
+    }
     if (ok) {
-        pp->ctx = std::make_unique<mmq::Context>();
-        pp->run_ctx = pp->ctx.get();
-        mmq::iota(pp->ident, (int64_t) ident_rows, pp->s);
         peer_had_signs(*pp);   // APR: on the peer's device
         ok = cudaStreamSynchronize(pp->s) == cudaSuccess;
     }
@@ -3524,6 +3593,8 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         }
         if (ok) host(pp->host_src, pp->host_src_cap, (size_t) pp->cap_rows);
         if (ok) host(pp->host_bounds, bounds_cap, PeerPrefill::kHostBounds);
+        size_t jobs_hcap = 0;
+        if (ok && pp->p100) host(pp->host_jobs, jobs_hcap, pp->jobs_cap);
         if (!ok) {
             cudaSetDevice(prev);
             err = "prefill peer: the host route's pinned buffers (" +
@@ -6011,7 +6082,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
                         const bool pre_peer_i8 = m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr &&
                                                  !fused_l && peer_layer_i8_ok(l);
-                        const bool pre_peer = pre_mmq || pre_peer_i8;
+                        const bool pre_peer = pre_mmq || pre_peer_i8 || (m.pp && m.pp->p100);
                         // STRATA_PF_PEER_CPU: an expert the peer computes below (streamed to it, or held by it) is not
                         // the CPU's to take, nor one the primary would stream
                         auto peer_takes = [&](int32_t e) -> bool {
@@ -6600,14 +6671,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else if (i8_l) {
                             // (the int8 kernels read the tokens' q8_1 rows through src_dev: no per-row copy at all)
                         } else {
-                            gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
+                            // (the peer's rows, the tail [peer_at, T*K), are gathered on the peer)
+                            const int64_t own = order_peer.empty() ? T * K : peer_at;
+                            gather_rows16(m.mixed_h, m.src_dev, m.Xs, own, N, m.cs);
                             // APR: Hadamard-folded gate/up take H (s * x); Xs is this layer's private gathered copy
                             // (rotated in fp16 storage, fp32 arithmetic: see the down projection's note below)
-                            if (had_gu) strata::kernels::hadamard_rows_f16(m.Xs, T * K, N, had_block, had_sx, m.cs);
+                            if (had_gu) strata::kernels::hadamard_rows_f16(m.Xs, own, N, had_block, had_sx, m.cs);
                         }
                         // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
                         const bool peer_i8 = i8_l && !wmma_l && m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr;
-                        peer_now = (use_mmq || peer_i8) && !order_peer.empty();
+                        peer_now = !order_peer.empty() && (m.pp->p100 || use_mmq || peer_i8);
                         if (peer_now) {
                             PeerPrefill& P = *m.pp;
                             // the host route's copies beside the compute stream: the primary's own experts start at once
@@ -6633,7 +6706,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             cudaStreamWaitEvent(ps, P.ev_in, 0);
                             if (P.out_pending) { cudaStreamWaitEvent(ps, P.ev_done, 0); P.out_pending = false; }
                             pe.mark(kPeMoeIn, ps);
-                            if (peer_i8) {
+                            if (P.p100) {   // rotate each token once on the peer, before gathering expert rows
+                                cudaMemcpyAsync(P.mixed_h, P.host_x16, (size_t) T * N * 2, cudaMemcpyHostToDevice, ps);
+                                if (had_gu) strata::kernels::hadamard_rows_f16(P.mixed_h, T, N, had_block, P.had_sx[(size_t) l], ps);
+                            } else if (peer_i8) {
                                 if (P.p2p) {
                                     cudaMemcpyPeerAsync(P.fr_xq, P.dev, m.fr_xq, prevd, (size_t) T * (size_t) (N / 32) * 36, ps);
                                 } else {
@@ -6675,7 +6751,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     int64_t gr = 0;
                                     for (size_t j = 0; j < n; ++j) {
                                         const int64_t c = m.cnt[(size_t) order_peer[j]];
-                                        if (j > g0 && (j - g0 == (size_t) MMQ_GROUP || gr + c > P.G)) { P.groups.push_back({g0, j}); g0 = j; gr = 0; }
+                                        if (j > g0 && ((j - g0 == (size_t) MMQ_GROUP && !P.p100) || gr + c > P.G)) { P.groups.push_back({g0, j}); g0 = j; gr = 0; }
                                         gr += c;
                                     }
                                     if (n > g0) P.groups.push_back({g0, n});
@@ -6738,9 +6814,65 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                                 pe.mark(kPeMoeGemm, ps);
                                 const auto& f = lay.fmt[(size_t) l];
+                                size_t jat = 0;   // p100k: this layer's jobs in host_jobs / jobs, group after group
                                 for (size_t g2 = 0; g2 < ng; ++g2) {
                                     const size_t j0 = P.groups[g2].first, j1 = P.groups[g2].second;
                                     const int ngx = (int) (j1 - j0);
+                                    if (P.p100) {
+                                        // p100k: the group's rows gathered (and rotated) on this card, gate/up and down in one
+                                        // grouped launch each, then into the per-token sums as the MMQ share does
+                                        const int64_t r0 = P.bounds_host[j0], nr = P.bounds_host[j1] - r0;
+                                        if (nr <= 0) continue;
+                                        const int64_t avg = nr / std::max(1, ngx);
+                                        const int bn = avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+                                        size_t nj = 0;
+                                        for (size_t j = j0; j < j1; ++j) nj += (size_t) ((P.bounds_host[j + 1] - P.bounds_host[j] + bn - 1) / bn);
+                                        if (jat + 2 * nj > P.jobs_cap) {
+                                            err = "prefill: the P100 peer's job table overflows";
+                                            cudaSetDevice(prevd);
+                                            return false;
+                                        }
+                                        strata::kernels::P100MoeJob* hg = P.host_jobs + jat;
+                                        strata::kernels::P100MoeJob* hd = hg + nj;
+                                        size_t q = 0;
+                                        for (size_t j = j0; j < j1; ++j) {
+                                            const uint8_t* bd = P.peer->slot_ptr(l, order_peer[j]);
+                                            if (bd == nullptr) {
+                                                err = "prefill: an expert left the P100 peer during a prompt chunk";
+                                                cudaSetDevice(prevd);
+                                                return false;
+                                            }
+                                            const int32_t a0 = P.bounds_host[j] - (int32_t) r0, a1 = P.bounds_host[j + 1] - (int32_t) r0;
+                                            for (int32_t r = a0; r < a1; r += bn) {
+                                                const int np = std::min<int32_t>(bn, a1 - r);
+                                                hg[q] = {bd, bd + f.up_off, (int) r, np};
+                                                hd[q] = {bd + f.down_off, nullptr, (int) r, np};
+                                                ++q;
+                                            }
+                                        }
+                                        static_assert(sizeof(strata::kernels::P100MoeJob) % 4 == 0, "jobs go up as int32 words");
+                                        copy_i32(reinterpret_cast<int32_t*>(P.jobs + jat), reinterpret_cast<const int32_t*>(hg),
+                                                 (int64_t) (2 * nj * sizeof(strata::kernels::P100MoeJob) / 4), ps);
+                                        gather_rows16(P.mixed_h, P.src + r0, P.Xs_g, nr, N, ps);
+                                        bool ok = strata::kernels::p100_moe_tq_gemm(f.gu_type, P.jobs + jat, (int) nj, bn, P.Xs_g, (int) N,
+                                                                                    P.GU_g, kFF2, (int) kFF2, true, ps);
+                                        if (ok) {
+                                            swiglu_interleaved(P.GU_g, P.H16_g, nr, ps);
+                                            if (had_d) strata::kernels::hadamard_rows_f16(P.H16_g, nr, kFF, had_block, P.had_sh[(size_t) l], ps);
+                                            ok = strata::kernels::p100_moe_tq_gemm(f.d_type, P.jobs + jat + nj, (int) nj, bn, P.H16_g, (int) kFF,
+                                                                                   P.Dm_b[0], N, (int) N, false, ps);
+                                        }
+                                        if (!ok) {
+                                            err = "prefill: the P100 peer's grouped expert GEMM failed";
+                                            cudaSetDevice(prevd);
+                                            return false;
+                                        }
+                                        jat += 2 * nj;
+                                        const int32_t* a = P.adds + P.adds_at[g2];
+                                        const int64_t nt = P.ntok[g2];
+                                        peer_gather_add(P.sum, P.Dm_b[0], r0, P.wk, P.pair, a, a + nt, a + 2 * nt + 1, nt, ps);
+                                        continue;
+                                    }
                                     int64_t maxr = 0;
                                     mmq::GatherGroup pgg{};
                                     const uint8_t* pblob[MMQ_GROUP] = {};
@@ -7185,7 +7317,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // Few-row experts (fewrows.hpp): research switch STRATA_PF_FEWROWS, off unless set
                         static const bool fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"), gp100_fp16_default(std::getenv("STRATA_PREFILL_MMQ")));
                         bool fr_q_done = false;   // the layer's rows quantized to q8_1 (once per layer)
+                        std::vector<char> pg_done;   // p100k: experts the grouped launches below already computed
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
+                            if (!pg_done.empty() && pg_done[j]) return true;
                             const int32_t e = order[j];
 #if STRATA_EXPERT_NIBBLE_BUILT
                             if (nib_l.on && (!use_mmq || direct || wmma_l || cslot < 0 || !lay.native ||
@@ -7479,6 +7613,61 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
                             return true;
                         };
+                        // p100k (Tesla P100): the layer's resident experts in one grouped launch per matrix (trellis pair on the FP16 path):
+                        // gate/up, SwiGLU and the down rotation over the rows, down. The per-expert chain launches ~8 kernels per routed
+                        // expert (launch-bound on the host). Streamed experts keep compute() below (their SwiGLU rewrites their rows first).
+                        if (!ws_layer && !use_mmq && p100_moe_on() && lay.native && m.Xs && m.Hh && m.GU && m.Dm && m.host_res && m.cache) {
+                            const auto& f = lay.fmt[(size_t) l];
+                            if (!f.tail_off && f.n_ff == kFF && f.n_embd == N &&
+                                strata::kernels::p100_moe_tq_supported(f.gu_type, (int) N, (int) kFF2) &&
+                                strata::kernels::p100_moe_tq_supported(f.d_type, (int) kFF, (int) N)) {
+                                int64_t rows = 0, nres = 0;
+                                for (size_t j = 0; j < order.size(); ++j) {
+                                    const int32_t e = order[j];
+                                    if (m.host_res[(size_t) l * m.g->n_expert + e] >= 0 && m.cnt[(size_t) e] > 0) { rows += m.cnt[(size_t) e]; ++nres; }
+                                }
+                                if (nres > 0) {
+                                    const int64_t avg = rows / nres;
+                                    const int bn = avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+                                    std::vector<strata::kernels::P100MoeJob> jg, jd;
+                                    std::vector<char> done(order.size(), 0);
+                                    for (size_t j = 0; j < order.size(); ++j) {
+                                        const int32_t e = order[j];
+                                        const int32_t cs_slot = m.host_res[(size_t) l * m.g->n_expert + e];
+                                        const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
+                                        if (cs_slot < 0 || ne <= 0) continue;
+                                        const uint8_t* blob = m.cache->device_slot(cs_slot);
+                                        for (int64_t r = 0; r < ne; r += bn) {
+                                            const int np = (int) std::min<int64_t>(bn, ne - r);
+                                            jg.push_back({blob, blob + f.up_off, (int) (o0 + r), np});
+                                            jd.push_back({blob + f.down_off, nullptr, (int) (o0 + r), np});
+                                        }
+                                        done[j] = 1;
+                                    }
+                                    strata::kernels::P100MoeJob* jdev = p100_moe_jobs(2 * jg.size());
+                                    if (jdev != nullptr) {
+                                        std::vector<strata::kernels::P100MoeJob> both(jg);
+                                        both.insert(both.end(), jd.begin(), jd.end());
+                                        cudaMemcpyAsync(jdev, both.data(), both.size() * sizeof(both[0]), cudaMemcpyHostToDevice, m.cs);
+                                        const int nj = (int) jg.size();
+                                        bool ok = strata::kernels::p100_moe_tq_gemm(f.gu_type, jdev, nj, bn, m.Xs, (int) N, m.GU, kFF2, (int) kFF2, true, m.cs);
+                                        if (ok) {
+                                            const int64_t own = order_peer.empty() ? T * K : peer_at;   // the peer's rows are its own
+                                            swiglu_interleaved(m.GU, m.Hh, own, m.cs);
+                                            if (had_d) strata::kernels::hadamard_rows_f16(m.Hh, own, kFF, had_block, had_sh, m.cs);
+                                            ok = strata::kernels::p100_moe_tq_gemm(f.d_type, jdev + nj, nj, bn, m.Hh, (int) kFF, m.Dm, N, (int) N, false, m.cs);
+                                        }
+                                        if (ok) {
+                                            pg_done.swap(done);
+                                            stats_.experts_resident += nres;
+                                        } else {
+                                            err = "prefill: the P100 grouped expert GEMM failed";
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (ws_layer) {
                             // STRATA_MMQ_WS: the layer's gate/up in one launch, H of all its rows in one pass, its down
                             // in one launch (no expert of the layer is staged or streamed: nothing to wait for or give

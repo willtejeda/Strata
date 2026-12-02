@@ -371,9 +371,16 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (lay.native) {
         const auto& f = lay.fmt[(size_t) layer];
-        // APR: Hadamard-folded gate/up take H (s * x); d_x_ is this device's private copy, rotated in place
-        if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, H, f.had_block, d_sx_, s);
-        strata::kernels::quantize_q8_1_rows(d_x_, n_tok, H, d_q8_, s);
+        // The peer only consumes the packed rows. Keep the in-place rotation for the separate passes.
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        const bool folded = f.had_gu && strata::kernels::p100_hadamard_q8_1(d_x_, nullptr, n_tok, H, f.had_block, d_sx_, d_q8_, s);
+#else
+        constexpr bool folded = false;
+#endif
+        if (!folded) {
+            if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, H, f.had_block, d_sx_, s);
+            strata::kernels::quantize_q8_1_rows(d_x_, n_tok, H, d_q8_, s);
+        }
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
@@ -384,7 +391,21 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     }
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)
         try {
+#if !defined(STRATA_GPU_METAL)
+            // p100k STRATA_PEER_F16=1: FP16 rows with an end marker (half the bytes over this card's link); the verifier's
+            // row copy (copy_rows_from_mapped, the STRATA_DEC_BATCH path) reads them. Off when that path is off.
+            static const bool f16 = [] {
+                const char* v = std::getenv("STRATA_PEER_F16");
+                const char* db = std::getenv("STRATA_DEC_BATCH");
+                const bool on = v != nullptr && std::atoi(v) != 0 && !(db != nullptr && std::atoi(db) == 0);
+                if (on) std::fprintf(stderr, "strata: peer GPU rows go back as FP16 (STRATA_PEER_F16)\n");
+                return on;
+            }();
+            if (f16) strata::kernels::scatter_rows_f16m(d_out_, out, dm->out_row, rows, H, s);
+            else strata::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, H, s);
+#else
             strata::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, H, s);
+#endif
         } catch (const std::exception& e) { err = std::string("peer experts: scatter: ") + e.what(); return false; }
         launched_direct_ = true;
         return true;
