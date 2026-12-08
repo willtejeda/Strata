@@ -118,6 +118,10 @@ void peer_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_exper
                unsigned long long* grp_ptr, int32_t* grp_start, int32_t* grp_count,
                int32_t* grp_dst, int32_t* grp_tok, int32_t* grp_out_row, void* stream);
 void signal_stream_done(uint32_t* d_ptr, uint32_t val, void* stream);
+/// p100k (STRATA_PEER_F16): as scatter_rows_f32, but each row as FP16 in the first half of its float slot plus two marker
+/// words (NaN payloads no arithmetic produces) in the slot's last 8 bytes; copy_rows_from_mapped reads a marked row as FP16.
+constexpr uint32_t kPeerF16MarkA = 0x7FC0F16Au, kPeerF16MarkB = 0x7FC0F16Bu;
+void scatter_rows_f16m(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream);
 /// copy_rows_from_mapped after spinning on *flag >= value (every block's thread 0 polls the mapped flag; the

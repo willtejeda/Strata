@@ -486,7 +486,7 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
 }
 
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                         const int32_t* kind, std::string& err, float* out, uint32_t want_flag) {
+                         const int32_t* kind, std::string& err, float* out, uint32_t want_flag, [[maybe_unused]] bool mapped_f16) {
     if (autonomous_) {
         signaled_target_flag_ = true;
         launched_direct_ = true;
@@ -545,9 +545,16 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (lay.native) {
         const auto& f = lay.fmt[(size_t) layer];
-        // APR: Hadamard-folded gate/up take H (s * x); d_x_ is this device's private copy, rotated in place
-        if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, H, f.had_block, d_sx_, s);
-        strata::kernels::quantize_q8_1_rows(d_x_, n_tok, H, d_q8_, s);
+        // The peer only consumes the packed rows. Keep the in-place rotation for the separate passes.
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        const bool folded = f.had_gu && strata::kernels::p100_hadamard_q8_1(d_x_, nullptr, n_tok, H, f.had_block, d_sx_, d_q8_, s);
+#else
+        constexpr bool folded = false;
+#endif
+        if (!folded) {
+            if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, H, f.had_block, d_sx_, s);
+            strata::kernels::quantize_q8_1_rows(d_x_, n_tok, H, d_q8_, s);
+        }
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
@@ -564,6 +571,17 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     uint32_t* const flag_target = (direct && direct_signal_env && want_flag > 0) ? d_target_flag_ : nullptr;
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)
         try {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            static const bool f16 = [] {
+                const char* v = std::getenv("STRATA_PEER_F16");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            if (mapped_f16 && f16) {
+                strata::kernels::scatter_rows_f16m(d_out_, out, dm->out_row, rows, H, s);
+                if (flag_target != nullptr) strata::kernels::signal_stream_done(flag_target, want_flag, s);
+                if (d_done_seq_ != nullptr) strata::kernels::signal_stream_done(d_done_seq_, seq_, s);
+            } else
+#endif
             if (d_blocks_finished_ != nullptr) {
                 strata::kernels::scatter_rows_and_signal_f32(d_out_, out, dm->out_row, rows, H, d_done_seq_, seq_,
                                                              d_blocks_finished_, s, flag_target, want_flag);
