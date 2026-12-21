@@ -6752,9 +6752,11 @@ __global__ void __launch_bounds__(256) dense_i8_tc_k256_cpasync_kernel(
 #endif
 }
 
-#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80
+#if !defined(__HIPCC__)
 namespace {
 // ---- Row-Scaled W8A8 Dense Trunk Verify (mma.sync.m16n8k32, zero inner-loop scale multiplies, cp.async.cg + PDL) ----
+// Keep kernel declarations visible to the Pascal device pass for CUDA host-stub linking.
+// Only sm_80+ can reach these kernels from dense_i8_tc_w8a8_prepare.
 __device__ __forceinline__ void w8a8_cp_async16(void* smem_dst, const void* gmem_src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
@@ -6777,6 +6779,7 @@ __device__ __forceinline__ void w8a8_cp_async_wait() {
 
 __global__ void repack_q8_0_to_row_w8a8_kernel(const uint8_t* __restrict__ w_q8, int8_t* __restrict__ w_i8,
                                                float* __restrict__ w_sc, int n_in, int n_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = (int) blockIdx.x * 8 + warp;
@@ -6803,10 +6806,14 @@ __global__ void repack_q8_0_to_row_w8a8_kernel(const uint8_t* __restrict__ w_q8,
         const int q = (inv > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv))) : 0;
         dst[b * 32 + lane] = (int8_t) q;
     }
+#else
+    (void) w_q8; (void) w_i8; (void) w_sc; (void) n_in; (void) n_out;
+#endif
 }
 
 __global__ void repack_q6_k_to_row_w8a8_kernel(const uint8_t* __restrict__ w_q6k, int8_t* __restrict__ w_i8,
                                                float* __restrict__ w_sc, int n_in, int n_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = (int) blockIdx.x * 8 + warp;
@@ -6863,6 +6870,9 @@ __global__ void repack_q6_k_to_row_w8a8_kernel(const uint8_t* __restrict__ w_q6k
             o[lane + 96] = (int8_t) ((inv > 0.0f) ? max(-127, min(127, __float2int_rn(d * (float) sc[is + 6] * (float) q4 * inv))) : 0);
         }
     }
+#else
+    (void) w_q6k; (void) w_i8; (void) w_sc; (void) n_in; (void) n_out;
+#endif
 }
 
 template <int NTILES>
