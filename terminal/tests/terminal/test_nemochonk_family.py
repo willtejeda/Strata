@@ -21,7 +21,17 @@ from strata_control import shape_engine, strata_manifest
 
 class Pins(unittest.TestCase):
     def test_the_four_packs_and_the_tokenizer_files_are_pinned(self):
-        self.assertEqual(set(F.FILES), {F.MODEL_FILES["Ultra"], F.MODEL_FILES["Compact"], F.DMTP5_FILE, F.VISION_FILE})
+        self.assertEqual(
+            set(F.FILES),
+            {
+                F.MODEL_FILES["Ultra"],
+                F.MODEL_FILES["Compact"],
+                F.MODEL_FILES["CHiPS-Ultra"],
+                F.MODEL_FILES["CHiPS-Compact"],
+                F.DMTP5_FILE,
+                F.VISION_FILE,
+            },
+        )
         for name, (size, sha) in {**F.FILES, **F.TOKENIZER_FILES}.items():
             self.assertGreater(size, 0, name)
             self.assertRegex(sha, r"^[0-9a-f]{64}$", name)
@@ -186,6 +196,9 @@ class Engine(unittest.TestCase):
 
     def test_manifest_words_name_the_family_before_the_size_guess(self):
         self.assertEqual(strata_manifest.family_of_manifest({"arch": "nemochonk_nano_v31"}), strata_manifest.NEMOCHONK)
+        # the released Compact / Ultra files (.strata v3.1): the model is named under "architecture" and nothing else names it
+        released = {"architecture": "nemochonk_mistral5_nano_95b_a7b", "format_version": "strata_v3.1_c1.2", "tier": "compact"}
+        self.assertEqual(strata_manifest.family_of_manifest(released), strata_manifest.NEMOCHONK)
         self.assertEqual(strata_manifest.family_from_hints("NemoChonk-Nano-95B-A7B-Ultra.strata", 50_699_124_736), strata_manifest.NEMOCHONK)
         self.assertEqual(strata_manifest.family_from_hints("something.strata", 50_699_124_736), strata_manifest.HY4)       # the old size guess is unchanged for other names
 

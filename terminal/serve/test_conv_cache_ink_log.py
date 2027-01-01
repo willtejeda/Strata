@@ -63,5 +63,45 @@ class InklingCard(unittest.TestCase):
         self.assertEqual(view["budget_mib"], 8192)
 
 
+class NemochonkCard(unittest.TestCase):
+    """#10571: ConvCacheLog parses [ncx] serve/conv-cache lines and conversation_cache_view reports them."""
+    ON = "[ncx] serve: host-RAM conversation cache ON (16384 MiB, 20 slots, min 1024 tokens)\n"
+    PARK = "[ncx] conv-cache: parked 90615 tokens (12 ckpts, 1214.5 MiB) in 723.9 ms; slots=5/20 used=9878.7/16384 MiB evictions=2\n"
+    RESTORE = "[ncx] conv-cache: restored 112801 tokens (1128.7 MiB H2D) in 165.8 ms\n"
+
+    def test_ncx_on_park_and_restore_populate_metrics_view(self):
+        st = poll(self.ON, self.PARK, self.RESTORE)
+        self.assertEqual((st["parked"], st["parks"], st["restores"], st["evictions"]), (5, 1, 1, 2))
+        self.assertEqual(st["bytes"], int(round(9878.7 * 1048576)))
+        self.assertEqual((st["last_event"], st["last_tokens"]), ("restored", 112801))
+        view = conversation_cache_view({}, [], {}, st)
+        self.assertTrue(view["enabled"])
+        self.assertEqual((view["budget_mib"], view["slots"]), (16384, 20))
+        self.assertEqual((view["parked"], view["parks"], view["restores"], view["evictions"]), (5, 1, 1, 2))
+        self.assertNotIn("_log_budget_mib", view)
+        self.assertNotIn("_log_slots", view)
+        # Engine INFO fields still take precedence when present.
+        view_info = conversation_cache_view({"conversation_cache_mib": 32768, "conversation_cache_slots": 40}, [], {}, st)
+        self.assertEqual((view_info["budget_mib"], view_info["slots"]), (32768, 40))
+
+    def test_metal_cache_events_count_once_across_polls(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text("[metal] serve: host-RAM conversation cache ON (8192 MiB, 12 slots, min 1024 tokens)\n")
+            reader = ConvCacheLog()
+            view = conversation_cache_view({}, [], {}, reader.poll(str(log), 0))
+            self.assertEqual((view["budget_mib"], view["slots"]), (8192, 12))
+            with log.open("a") as f:
+                f.write("[metal] conv-cache: parked 8192 tokens (2 ckpts, 186.9 MiB) in 6.5 ms; "
+                        "slots=5/12 used=3223.3/8192 MiB evictions=2\n")
+                f.write("[metal] conv-cache: restored 30772 tokens (330.7 MiB) in 35.4 ms\n")
+                f.write(self.RESTORE.replace("[ncx]", "[other]"))
+            for _ in range(2):
+                st = reader.poll(str(log), 0)
+                self.assertEqual((st["parked"], st["parks"], st["restores"], st["evictions"]), (5, 1, 1, 2))
+                self.assertEqual(st["bytes"], round(3223.3 * 1048576))
+                self.assertEqual((st["last_event"], st["last_tokens"]), ("restored", 30772))
+
+
 if __name__ == "__main__":
     unittest.main()

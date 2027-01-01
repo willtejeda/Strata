@@ -825,11 +825,21 @@ public:
     /// margin - the soft --resident-experts mode's second try when the whole complement does not fit;
     /// false when not even one expert fits.  On Windows the mapped experts leave the working set before any reading.
     static constexpr uint64_t kResidentWhatFits = ~0ull;
+    /// **The unified startup pass (STRATA_UNIFIED_STARTUP).**  A per-layer GPU-fill hook for `pin_cache_complement`'s
+    /// region path: after the path reads a whole layer's three role regions into its wave buffers (to copy that
+    /// layer's complement experts into the RAM arena), it calls `gpu_fill(layer, bufs, skips)` so the caller fills
+    /// the GPU cache slots from the SAME buffers - one drive read feeds both destinations instead of the wave fill
+    /// and the complement build each reading the whole layer.  `bufs[r]` is role region r's buffer, `skips[r]` the
+    /// sector offset the bytes land at (exactly what `read_layer_regions` produces).  Return false on a GPU-fill
+    /// failure: the complement build then fails the way any fill failure does, and the caller decides (the profile
+    /// fill treats a post-wave failure as fatal).  Null (the default) keeps the two-pass flow byte-identical.
+    using GpuFillFn = std::function<bool(int64_t layer, uint8_t* const* bufs, const uint64_t* skips)>;
     bool pin_cache_complement(
         const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr,
+        const GpuFillFn* gpu_fill = nullptr);
     /// A layer split: the prompt path borrows the TAIL SLOTS of every stage's cache - CUDA0's own part
     /// first, then every stage in order.  Set these BEFORE `pin_cache_complement` to keep those slots' experts
     /// in the RAM copy too: each region lists its stage's (layer, expert) pairs, the highest cache slot first,
@@ -1110,16 +1120,32 @@ public:
     };
     IoCounters io_counters() const;
 
+#if defined(STRATA_Q4_LITE)
+    /// STRATA_FILE_CACHE_MIB diagnostics: (hits, puts) of the fixed file-tier cache since open.  (0, 0) when the
+    /// cache is off.  A hit is a blob served from the cache instead of the file; a put is a blob stored in it.
+    std::pair<uint64_t, uint64_t> file_cache_counters() const;
+#endif
+
 private:
     const uint8_t* resident_blob(size_t index) const;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
+#if defined(STRATA_Q4_LITE)
+    /// The file read with no cache in front of it: unbuffered handles when open, else the mapping.
+    bool copy_from_files_uncached(int64_t layer, int64_t expert, uint8_t* dst) const;
+    /// Diagnostics only: would copy_from_files be served from the RAM cache?  False when the cache is off.
+    bool fcache_hit(int64_t layer, int64_t expert) const;
+#endif
     bool open_gguf(std::string& err);
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     bool claim_stage(int64_t key, size_t& v, bool& fill, bool ahead = false);
     bool fill_stage(size_t v, int64_t layer, int64_t expert, uint8_t* dst);
+#if defined(STRATA_Q4_LITE)
+    void publish_stage(size_t v, int64_t layer, bool ok, double us, bool hit = false);
+#else
     void publish_stage(size_t v, int64_t layer, bool ok, double us);
+#endif
     struct Fill { size_t v; int64_t layer, e; uint8_t* dst; };
     /// The claimed buffers' blobs: one overlapped batch when unbuffered, else the fetch threads' mapped copies.
     void fill_many(const std::vector<Fill>& todo);
@@ -1210,6 +1236,12 @@ private:
     std::vector<void*> pdirect_;              ///< open_prompt_direct: O_DIRECT fds for copy_blobs only
     std::vector<void*> direct_;               ///< #286: per file, an unbuffered handle (Windows) or O_DIRECT fd (Linux)
     uint64_t direct_sector_ = 4096;           ///< Windows FileStorageInfo hardware sector alignment (>= 4096)
+#if defined(STRATA_Q4_LITE)
+    /// STRATA_FILE_CACHE_MIB (opt-in, unset or 0 = off): a fixed, pageable RAM cache in front of the file tier.
+    struct FileBlobCache;
+    FileBlobCache* fcache_ = nullptr;
+    void setup_file_cache();
+#endif
     std::vector<int> role_file_;              ///< 3 x n_layers: index into maps_ / direct_
     /// blobs assembled in the stage buffers (`blob` hands those out): the GGUF in place, or any unbuffered source
     bool staged() const { return !role_ptr_.empty() || !direct_.empty() || io_pf_; }
@@ -1347,6 +1379,9 @@ private:
     bool complement_pinned_ = false;
     bool complement_partial_ = false;         ///< CS-T: only the first complement_pin_limit_ bytes are registered
     bool complement_registered_ = false;      ///< the arena is ordinary memory registered with cudaHostRegister (not cudaHostAlloc)
+#ifdef STRATA_Q4_LITE
+    bool complement_virtual_alloc_ = false;   ///< Windows VirtualAlloc backing for a page-aligned split complement
+#endif
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
     bool complement_ready_ = false;
@@ -1616,6 +1651,6 @@ private:
 /// `pad` (optional): the destination is the page-aligned padded layout (pin by need), see PadMap.
 LoadStats load_experts_gguf(const std::string& native, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered = false, const std::atomic<int>* ready = nullptr,
-                            const PadMap* pad = nullptr);
+                            const PadMap* pad = nullptr, bool drop_behind = false);
 
 }  // namespace strata::core

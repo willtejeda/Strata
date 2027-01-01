@@ -87,6 +87,8 @@ class Layout(unittest.TestCase):
 
     def test_only_the_ncx_engine_expands_in_serve(self):
         self.assertTrue(NI.expands_in_serve({"engine": "ncx-serve-0", "images": 1}))
+        self.assertTrue(NI.expands_in_serve({"engine": "ncsy-serve-0", "images": 1}))
+        self.assertTrue(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0", "backend": "metal", "images": 1}))   # Metal engine expands in serve (#12287)
         self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0", "images": 1}))   # the community engine expands one [IMG] itself
         self.assertFalse(NI.expands_in_serve({}))
         self.assertFalse(NI.expands_in_serve(None))
@@ -221,12 +223,41 @@ class ServeWithTheNcxEngine(unittest.TestCase):
         self.assertNotIn(IMG, got[0])                                             # the typed [IMG] is text
 
 
-    def test_expands_in_serve_covers_ncx_and_ncsy(self):
+    def test_expands_in_serve_covers_ncx_ncsy_and_metal(self):
         self.assertTrue(NI.expands_in_serve({"engine": "ncx-serve-0"}))
         self.assertTrue(NI.expands_in_serve({"engine": "ncsy-serve-0"}))
+        self.assertTrue(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0", "backend": "metal"}))
         self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0"}))
-        self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-metal"}))
+        self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0", "backend": "cuda"}))
         self.assertFalse(NI.expands_in_serve(None))
+
+    def test_responses_function_call_output_images_emit_img_placeholders(self):
+        """#10650: Codex CLI view_image sends input_image inside function_call_output on /v1/responses; must emit matching [IMG] placeholders."""
+        from serve.test_nemochonk_serve_e2e import post_json
+        small, mid = data_url(png(64, 64)), data_url(png(448, 448))
+        body = {
+            "model": "nemochonk",
+            "temperature": 0,
+            "tools": [{"type": "function", "name": "view_image", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+            "input": [
+                {"type": "message", "role": "user", "content": "Inspect the screenshot."},
+                {"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": '{"path": "frame1.png"}'},
+                {"type": "function_call_output", "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "frame1:"},
+                    {"type": "input_image", "image_url": small},
+                    {"type": "input_text", "text": "frame2:"},
+                    {"type": "input_image", "image_url": mid},
+                ]},
+            ],
+        }
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, self.harness(td, ["Two grey frames.</s>"]) as h:
+            r = post_json(f"{h.base}/v1/responses", body)
+            self.assertEqual(r["status"], "completed")
+            head, text, ids = h.gens()[-1]
+            self.assertEqual(self.blocks(ids), [(3, 3), (16, 16)])
+            self.assertEqual(sum(1 for w in head if w.startswith("image=")), 2)
+            self.assertIn("[TOOL_RESULTS]frame1:[IMG]", text)
+            self.assertIn("[IMG_END]frame2:[IMG]", text)
 
 
 if __name__ == "__main__":

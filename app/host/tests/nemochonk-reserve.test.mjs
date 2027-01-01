@@ -21,17 +21,17 @@ const bundle = async entry => {
   const tmp = mkdtempSync(join(tmpdir(), 'strata-nemochonk-res-'));
   try { writeFileSync(join(tmp, 'mod.mjs'), out.outputFiles[0].text); return await import(pathToFileURL(join(tmp, 'mod.mjs')).href); } finally { rmSync(tmp, { recursive: true, force: true }); }
 };
-const src = path => readFileSync(join(root, path), 'utf8');
+const src = path => readFileSync(join(root, path), 'utf8').replaceAll('\r\n', '\n');
 const python = readFileSync(join(root, '..', '..', 'terminal', 'strata_control', 'nemochonk_family.py'), 'utf8');
 const cfg = (extra = {}) => ({ exe: 'component:strata-nemochonk', arch: 'nemochonk', args: ['--model', '/m/NemoChonk-Nano-95B-A7B-Ultra.strata', '--ctx', '131072'], ...extra });
 
-test('the numbers are Qwen4\'s numbers: 2 GiB for Full performance, 20 % for Leave room for my work, nothing of the card', () => {
+test('the numbers are Qwen4\'s numbers: 2 GiB for Full performance, 20 % RAM + 1536 MiB display VRAM for Leave room for my work (#10666)', () => {
   assert.equal(NEMOCHONK_RAM_RESERVE_SYSTEM_MIB, QWEN4_RAM_RESERVE_SYSTEM_MIB);
   assert.equal(NEMOCHONK_RAM_RESERVE_SYSTEM_MIB, 2048);
   assert.equal(NEMOCHONK_RAM_RESERVE_WORK_FRACTION, QWEN4_RAM_RESERVE_WORK_FRACTION);
   assert.equal(NEMOCHONK_RAM_RESERVE_WORK_FRACTION, 0.2);
   assert.equal(NEMOCHONK_VRAM_RESERVE_WORK_MIB, QWEN4_VRAM_RESERVE_WORK_MIB);
-  assert.equal(NEMOCHONK_VRAM_RESERVE_WORK_MIB, 0);
+  assert.equal(NEMOCHONK_VRAM_RESERVE_WORK_MIB, 1536);
   assert.equal(NEMOCHONK_DEFAULT_PROFILE, 'performance', 'Full performance is the default');
   assert.equal(NEMOCHONK_RAM_RESERVE_WORK_MIN_GIB, 5);
   assert.equal(NEMOCHONK_RAM_RESERVE_WORK_MAX_GIB, 8);
@@ -66,13 +66,19 @@ test('the RAM kept free: 2 GiB by default and for Full performance, 20 % (5 to 8
   }
 });
 
-test('video memory is held back only by the person\'s own number, whichever Computer use choice', () => {
-  for (const profile of ['work', 'performance', undefined]) {
+test('video memory holds display-aware reserve on Leave room for my work (#10666), 0 on Full performance, explicit user number always wins', () => {
+  for (const profile of ['performance', undefined]) {
     assert.equal(nemochonkVramReserveMib(profile), 0, `${profile}: all of the card`);
     assert.equal(nemochonkVramReserveMib(profile, null), 0);
     assert.equal(nemochonkVramReserveMib(profile, 0), 0);
     assert.equal(nemochonkVramReserveMib(profile, 2048), 2048, `${profile}: their number`);
   }
+  assert.equal(nemochonkVramReserveMib('work'), 1536, 'work: 1536 MiB default display reserve');
+  assert.equal(nemochonkVramReserveMib('work', null, { gpus: [{ index: 0, vram_gb: 16 }] }), 1536);
+  assert.equal(nemochonkVramReserveMib('work', null, { gpus: [{ index: 0, vram_gb: 24 }] }), 1024);
+  assert.equal(nemochonkVramReserveMib('work', null, { gpus: [{ index: 0, vram_gb: 16, drives_display: false }] }), 0);
+  assert.equal(nemochonkVramReserveMib('work', null, { gpus: [{ index: 0, vram_gb: 64, uma: true }] }), 0);
+  assert.equal(nemochonkVramReserveMib('work', 2048), 2048, 'work: their number');
   assert.equal(nemochonkVramReserveMib('work', 1536.4), 1536);
   // no engine flag of the app's: Computer use for a native program leaves the arguments as setup wrote them, so no --vram-reserve-mib, no budget and no pool flag reach ncx
   const hw = { ram_gb: 64, gpus: [{ vram_gb: 24 }] };
@@ -123,7 +129,7 @@ test('the Models page: Computer use is there for NemoChonk, opens on Full perfor
   assert.deepEqual(lib.nemochonkKeepFitHardware({ ram_gb: 3, vram_gb: 8 }, 5), { ram_gb: 0, vram_gb: 8 }, 'never below zero');
   assert.deepEqual(lib.nemochonkKeepFitHardware({ ram_gb: null, vram_gb: 8 }, 2), { ram_gb: null, vram_gb: 8 }, 'unknown stays unknown');
   assert.match(models, /nemochonkKeepFitHardware\(labelHardware0, nemochonkRamKeepGib\(resourceProfile, pcRam, null\)\)/);
-  assert.match(models, /nemochonkDraftFitHardware\(nemoPictures \? nemochonkFitHardware\(labelHardwareKept, nemoPictures\) : labelHardwareKept, nemochonkDraftingWanted\(lingMtp\)\)/, 'the reader and the draft shard count at their real sizes, after the reserve');
+  assert.match(models, /nemochonkDraftFitHardware\(nemoPictures \? nemochonkFitHardware\(labelHardwareKept, nemoPictures\) : labelHardwareKept, nemochonkDraftingWanted\(lingMtp, selectedSize\?\.nemochonk\?\.dmtp5\)\)/, 'the reader and the draft shard count at their real sizes, after the reserve');
   // nothing else of the app's is held back from NemoChonk: no 75 % pool, no headroom, no cap
   const mjs = src('server/nemochonk.mjs') + src('src/lib/nemochonk-catalog.ts') + src('src/lib/nemochonk-pictures.ts');
   assert.doesNotMatch(mjs, /0\.75|headroom|HEADROOM|\* ?0\.8\b/i);

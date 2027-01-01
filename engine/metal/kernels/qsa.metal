@@ -254,7 +254,7 @@ kernel void qsa_score(device const float* qidx [[buffer(0)]], device const half*
 // every row of the window (qsa_score read the whole pooled table once a row).  Each (row, block) score is qsa_score's own
 // arithmetic in the same order, so the scores are bitwise the same.  grid (ceil(max blocks / 8), 1), 256 threads.  Not for
 // the batch rows (rinfo: a slot's own pooled table per row): those keep qsa_score.
-kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
+kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const half* pooled [[buffer(1)]],
                         device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
                         constant QsaArgs& a [[buffer(4)]],
                         uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -264,7 +264,7 @@ kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const flo
     if (b > last_bid) return;
     float kp[4] = {0.0f, 0.0f, 0.0f, 0.0f}, kd[4];
     if (b < last_bid)   // some row reads block b from the pooled table
-        for (int i = 0; i < 4; ++i) kp[i] = pooled[b * ID + lane + 32 * i];
+        for (int i = 0; i < 4; ++i) kp[i] = float(pooled[b * ID + lane + 32 * i]);
     if (b >= ((a.pos0 + 1) >> 2))   // some row's tail block (the dead key): only the last few blocks
         for (int i = 0; i < 4; ++i) kd[i] = dead[lane + 32 * i];
     const uint stride = a.max_cells / 4 + 2;
@@ -289,6 +289,9 @@ kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const flo
 // threshold key T and how many cells with key == T to take (the lowest cells first).
 static inline uint okey(float f) {
     const uint u = as_type<uint>(f);
+#if defined(STRATA_Q4_LITE)
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0u;
+#endif
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 kernel void qsa_topk(device const float* scores [[buffer(0)]], device int* ids [[buffer(1)]],

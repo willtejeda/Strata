@@ -76,9 +76,9 @@ QWEN35_PATTERN = (
 # JoyAI and Hunyuan-dense).  UNLIKE the single-pattern families it is a SEQUENCE: each pattern splits the pieces the
 # one before it left (a span a pattern does not match stays a piece of its own), so digits (runs of 1..3) and CJK
 # runs are cut out before the general word / punctuation / whitespace pattern sees the rest.
-# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") splits like the deepseek3 sequence; no other name is added here (a model whose pre-tokenizer
-# is another type is still refused with its name).
-DEEPSEEK3_PRES = ("hy_v4",)
+# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") and DeepSeek-V4.1-Flash-1214 GGUFs ("joyai-llm") split like the
+# deepseek3 sequence; any other unknown pre-tokenizer name is still refused with its name.
+DEEPSEEK3_PRES = ("hy_v4", "joyai-llm")
 
 DEEPSEEK3_PATTERNS = (
     r"\p{N}{1,3}",
@@ -99,6 +99,9 @@ O200K_PATTERN = (
     r"|\s+"
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
+# Muse Glimmer's `tokenizer.ggml.pre` is "llama4": llama.cpp maps it to the GPT4O rule and leaves ignore_merges OFF
+# (src/llama-vocab.cpp: the llama4 arm sets clean_spaces = false only), unlike the o200k names above.
+LLAMA4_PRES = ("llama4",)
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
 IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
 
@@ -184,14 +187,15 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "nemochonk"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
-    if p in O200K_PRES:
+    if p in O200K_PRES or p in LLAMA4_PRES:
         return "o200k"
     return None
 
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None, normalizer: str | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None, normalizer: str | None = None,
+                 ignore_merges: bool | None = None):
         self.tokens = tokens
         self.pre = pre
         # the tokenizer.json's text normalizer: "nfc" (Ling-3.2-Air) composes the text between special tokens before it is split; None applies none
@@ -199,8 +203,9 @@ class Tokenizer:
             raise ValueError("this tokenizer names a text normalizer Strata does not have (%r)" % (normalizer,))
         self.nfc = normalizer == "nfc"
         # Qwen4-35B-A3B's "qwen4" pre-tokenizer is qwen35's split rule with ignore_merges on, as llama.cpp reads it
-        # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).
-        self.ignore_merges = pre in IGNORE_MERGES_PRES
+        # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).  An explicit ignore_merges (from a
+        # converted pack's tokenizer.json) overrides the pre-type default.
+        self.ignore_merges = (pre in IGNORE_MERGES_PRES) if ignore_merges is None else bool(ignore_merges)
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
@@ -287,6 +292,7 @@ class Tokenizer:
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
+        self._has_nl_special = any("\n" in t for t in self.special_tokens)
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -431,7 +437,7 @@ class Tokenizer:
         """Drop cached piece encodings when a model unloads."""
         self._piece_ids.clear()
 
-    def _encode_plain(self, text: str) -> list[int]:
+    def _encode_plain(self, text: str, marks: list | None = None, base_off: int = 0, base_toks: int = 0) -> list[int]:
         out: list[int] = []
         if self.nfc:
             import unicodedata
@@ -439,6 +445,10 @@ class Tokenizer:
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
+        emit_marks = (marks is not None) and (not self.nfc) and (not self._has_nl_special) and len(text) >= 1024
+        off = 0
+        last_mark = -512
+        n_text = len(text)
         for piece in self._split(text):
             got = cache.get(piece)
             if got is None:
@@ -455,6 +465,16 @@ class Tokenizer:
                 if len(piece) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
+            if emit_marks:
+                off += len(piece)
+                # Exact pre-tokenizer resume boundary: a newline-terminated piece followed immediately by a
+                # non-whitespace ASCII character cannot merge across `off` in any supported pre-tokenizer regex
+                # (qwen35, qwen2, deepseek3, o200k, ling32 without NFC, nemochonk).
+                if (off - last_mark >= 512 and off < n_text and piece and piece[-1] == "\n"):
+                    nxt = text[off]
+                    if ord(nxt) < 128 and not nxt.isspace():
+                        marks.append((base_off + off, base_toks + len(out)))
+                        last_mark = off
         return out
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
@@ -469,7 +489,7 @@ class Tokenizer:
         the encoding of a longer text with the same beginning can resume (PromptEncoder).
         """
         if pat is None:
-            return self._encode_plain(text)
+            return self._encode_plain(text, marks, 0, 0)
         out: list[int] = []
         pos = 0
         # Matches arrive in text order. For reusable span sequences, consume each
@@ -492,13 +512,13 @@ class Tokenizer:
             elif plain and any(a <= start < b for a, b in plain):
                 continue
             if start > pos:
-                out.extend(self._encode_plain(text[pos:start]))
+                out.extend(self._encode_plain(text[pos:start], marks, pos, len(out)))
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
             if marks is not None:
                 marks.append((pos, len(out)))
         if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]))
+            out.extend(self._encode_plain(text[pos:], marks, pos, len(out)))
         return out
 
     def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
@@ -606,19 +626,42 @@ class PromptEncoder:
         # (text, plain spans, ids, mark ends, mark counts)
         self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
         self.lock = threading.Lock()
+        self._cold_lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
-    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
-        plain = tuple(sorted(plain))
-        with self.lock:
-            entries = self.entries                      # replaced, never changed in place
-        margin = self.tok.max_special_len - 1
+    def _find_best(self, entries, text: str, plain: tuple, margin: int):
         src, cut_k = None, -1
+        n_text = len(text)
+        # Early-exit on large prompts once a kept entry leaves <= 2048 chars to encode.
+        good_enough = n_text - 2048 if n_text > 8192 else n_text
         for e in entries:
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
             k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
             if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
                 src, cut_k = e, k
+                if e[3][k] >= good_enough:
+                    break
+        return src, cut_k
+
+    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+        plain = tuple(sorted(plain))
+        with self.lock:
+            entries = self.entries                      # replaced, never changed in place
+        margin = max(1, self.tok.max_special_len - 1)
+        src, cut_k = self._find_best(entries, text, plain, margin)
+        # If a large prompt misses (or leaves a large uncached suffix), serialize the cold prefix encode so
+        # concurrent requests sharing a large prefix encode it once instead of redundantly under the GIL.
+        need_cold = len(text) > 8192 and (src is None or (len(text) - src[3][cut_k]) > 8192)
+        if need_cold and store:
+            with self._cold_lock:
+                with self.lock:
+                    entries = self.entries
+                src, cut_k = self._find_best(entries, text, plain, margin)
+                if src is None or (len(text) - src[3][cut_k]) > 8192:
+                    return self._encode_with(text, plain, store, src, cut_k)
+        return self._encode_with(text, plain, store, src, cut_k)
+
+    def _encode_with(self, text: str, plain: tuple, store: bool, src, cut_k: int) -> list[int]:
         if src is None:
             ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
             ends, counts = [m[0] for m in marks], [m[1] for m in marks]
@@ -647,12 +690,13 @@ class PromptEncoder:
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
-def extract(gguf_path, out_dir) -> dict:
-    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
-    out = pathlib.Path(out_dir) / "tokenizer"
+def extract_dir(gguf_path, tok_dir) -> dict:
+    """Write the tokenizer directly into `tok_dir` (e.g. `<pack>/tokenizer` or any explicit serve tokenizer path)."""
+    out = pathlib.Path(tok_dir)
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
-    is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
+    kind = pre_tokenizer_kind(tk.pre)
+    is_o200k = kind == "o200k"
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -661,10 +705,11 @@ def extract(gguf_path, out_dir) -> dict:
         "special_ids": tk.special_ids,
         "add_bos_token": False,
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
-        # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
-        # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        # The pattern is SHIPPED, not recomputed by the reader: it is transcribed for the declared `pre` type.
+        "pre_pattern": O200K_PATTERN if is_o200k else (list(DEEPSEEK3_PATTERNS) if kind == "deepseek3" else QWEN35_PATTERN),
+        "pre_pattern_source": ("o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
+                               else "deepseek3 sequence pre_tokenizer" if kind == "deepseek3"
+                               else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
@@ -678,6 +723,11 @@ def extract(gguf_path, out_dir) -> dict:
     if tpl:
         (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
     return cfg
+
+
+def extract(gguf_path, out_dir) -> dict:
+    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
+    return extract_dir(gguf_path, pathlib.Path(out_dir) / "tokenizer")
 
 
 def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> dict:

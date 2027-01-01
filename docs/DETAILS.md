@@ -88,9 +88,15 @@ changes the order only with `--reorder` (your trace's pairs first, then the base
 
 ## Which model?
 
-[MODELS.md](MODELS.md) is the page for choosing a model: sizes, memory, providers and what fits. The families are
-Qwen3.8-Flash-Next (with its Coder, Swift, Gyro, Unsloth and NVFP4 variants) and Qwen3.6-35B-A3B
-([QWEN36.md](QWEN36.md)). The ISTA-DASLab Qwen3.8-Flash-Next packs are:
+[MODELS.md](MODELS.md) is the page for choosing a model: sizes, memory, providers and what fits. The primary shipped
+families are **Qwen4-35B-A3B** ([QWEN4_35B.md](QWEN4_35B.md), `STRATA_Q4_LITE`-fenced with bit-exact Blackwell
+`STRATA_SM120_FILL` `34_wide_steps` default-ON), **Mistral 5 NemoChonk Nano** ([NEMOCHONK.md](NEMOCHONK.md)),
+**Qwen3.8-Flash-Next** (carried `strata-engine`, with its Coder, Swift, Gyro, Unsloth and NVFP4 variants),
+**Tencent Hy4.1-Flash**, **DeepSeek-V4.1-Flash-1214** ([DEEPSEEK41.md](DEEPSEEK41.md)), **Meta Muse-Glimmer 1.5 30B**,
+**Ling 3.2 Air**, and **Inkling-2-Mini** (plus secondary catalog entry [Qwen3.6-35B-A3B](QWEN36.md)).
+The server also supports optional `llguidance`-backed constrained JSON/tool grammar (`terminal/serve/constrain.py`),
+opt-in byte-range GGUF delta updates (`STRATA_DELTA_UPDATE=1`), and fail-closed `api_key_env` credentials.
+The ISTA-DASLab Qwen3.8-Flash-Next packs are:
 
 | Model | Download | RAM it uses | Speed | Quality |
 | --- | ---: | ---: | --- | --- |
@@ -400,6 +406,14 @@ that reads this line must accept `ms/window = adapt wait` for a serial run.
 When the start stops with "the draft head does not fit" (a 12 GB card with a long context), the engine says how much it needs
 and which smaller subset fits. Setup suggests `--draft-vocab en` on cards under 14 GB and does not set it.
 
+**A CUDA Qwen4 run without speculation.** For a copied direct-serve config, set `"drafting": "off"` and
+`"qwen4_mtp_mode": "off"`. Keep the existing supported `--spec` value in `args`. Native IQ packs require
+`--spec T` with `T >= 2` even with no drafter. Use `--suffix-draft 0 --lookup-max-t 0 --lookup-chain 0`:
+`--suffix-draft 0` stops ordinary suffix lookup, `--lookup-max-t 0` turns off extended lookup windows,
+and `--lookup-chain 0` keeps lookup chaining off. Check the startup command for these settings and the
+absence of `--draft` and `--mtp`. If the response includes `timings.draft_n` and
+`timings.draft_n_accepted`, both should be zero.
+
 **Reproducible output.** With the IQ models the CPU rounds one-token expert groups and multi-token groups differently, so the
 same prompt at temperature 0 can end in a different, equally good answer when drafting, cache state or a resumed conversation
 differ. `STRATA_IQ_MT_MIN=1` uses the multi-token kernels for every group, so the answer no longer depends on drafting (IQ3_S
@@ -486,6 +500,7 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | API | Endpoint |
 | --- | --- |
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
+| OpenAI text completions (stream and non-stream, raw prompt) | `POST /v1/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
 | Model list and health | `GET /v1/models`, `GET /v1/models/{id}`, `GET /models`, `GET /health` |
@@ -497,6 +512,14 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | Request totals in llama-server's metric names | `GET /metrics/prometheus` |
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
 | API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests` |
+
+`POST /v1/completions` takes one string `prompt` verbatim, including special tokens, and returns the raw
+continuation in `choices[].text`. It does not apply a chat template or strip thinking tags, whitespace or tool-call
+text. Clients must include any no-think prefix themselves. Automatic answer-room budgets and chat recovery are
+off; an explicit request thinking budget still works when the prompt ends inside `<think>`. Server and shared
+thinking budgets do not apply. `stop`, `echo`, `max_tokens`, token usage and engine end-of-turn tokens still work.
+Only `n=1` and `best_of=1` are supported; token-id prompts, `suffix` and `logprobs` are not supported. With streaming,
+`stream_options: {"include_usage": true}` puts usage in a separate final chunk with `choices: []`.
 
 ```python
 from openai import OpenAI
@@ -513,9 +536,15 @@ print(r.choices[0].message.content)
   has no sample. With an API key, the scraper sends it as a bearer token. Ready-made files are in `docs/monitoring/`:
   `prometheus.yml`, `servicemonitor.yaml` and `grafana-strata.json`.
 - **Metadata.** `/models` and `/v1/models` list only the loaded model: the OpenAI fields (`id`, `object`, `created`,
-  `owned_by`), its context limit (`max_model_len`, `context_length`, `max_context_length`, `meta.n_ctx`), the answer cap
-  (`limit.output` and `meta.llamaswap.max_output_tokens`: the context less the engine's margin, lowered by a smaller
-  `max_tokens` from the app's Chat settings) and its input modalities. `/props` exposes
+  `owned_by`), its context limit (`max_model_len`, `context_length`, `max_context_length`, `meta.n_ctx`), its input
+  modalities and the answer cap (`limit.output` and `meta.llamaswap.max_output_tokens`). The answer cap is the context
+  less the engine's margin, lowered by the app's Chat setting `max_tokens` when it is a positive number, else by the
+  run config's top-level `"max_tokens"` (a server key, kept with the model and never passed to the engine).
+  That cap is also what a request that names none gets, on all three APIs (`/v1/chat/completions`, `/v1/messages`,
+  `/v1/responses`), and `/props` reports it as `n_predict`, so the published number and the applied one are the same.
+  A request with thinking on and no cap of its own gets that cap too, so the `answer_room` rule takes its quarter
+  from that cap rather than from the whole context. The `"max_tokens"` inside a `vision` block is a different key:
+  it caps the tokens of a picture, not the answer. `/props` exposes
   the chat template, context limit, configured generation defaults, model path and engine version. `n_predict: -1` means no
   fixed output cap. `/slots` uses llama.cpp's names (`n_ctx`, `n_prompt_tokens`). `total_slots` is the number of `--batch` slots
   (1 without). These endpoints require the API key when one is configured and never load, unload or restart models.
@@ -563,12 +592,12 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `inkling_thinking_budget` | by level | Inkling-2-Mini only: the default thinking budget, in tokens, for a request (and config) that names none. One number for every level; `0` none. Unset: 1,024 at `none` / `minimal`, 2,048 at `low`, 4,096 at `medium`, 8,192 at `high`, 16,384 at `xhigh` / `max`. `STRATA_INKLING_THINKING_BUDGET` in the environment does the same, `STRATA_INKLING_EFFORT` sets the default thinking level (`low`). See [MODELS.md](MODELS.md#inkling-2-mini-thinking-levels). |
 | `inkling_budget_cap` | `true` | Inkling-2-Mini only (#7133): Claude Code's own default request, `thinking.budget_tokens` of exactly 31,999 on `/v1/messages` (level `high`), is held to the default budget of the level it runs at (above): 8,192 tokens at `high`, not 31,999. Every other budget a client sends goes through as it is: any other `budget_tokens`, `reasoning_budget_tokens` and its aliases (`thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`), a budget with `reasoning_effort` and `max_completion_tokens`; a request's own `0` still means no budget; the run config's own `reasoning_budget_tokens` is not capped. `false` (or `STRATA_INKLING_BUDGET_CAP=0` in the environment) lets Claude Code's default use the full 31,999. The first request that is held prints one `[strata] the client's default thinking budget of ...` line. |
 | `inkling_image_max_mp` | `0.8` on CUDA and CPU, off on HIP, SYCL and Metal | Inkling-2-Mini only: a picture with more megapixels than this is scaled down (same proportions; JPEG stays JPEG, else PNG) before the engine reads it; a picture at or under it, a 1024x768 one for instance, is passed on unchanged (a 1920x1080 screenshot is scaled to about 1190x670). The engine has no GPU picture reader on CUDA: its CPU reader takes about 15 s for 0.25 MP, 1 minute for 0.8 MP, 5.5 minutes for 2 MP and 12 minutes for 3 MP (measured on a 6-core PC, nothing else running), and says nothing meanwhile. One line in the server window names every picture that was scaled. `0` turns the cap off, any number above 0 sets it on every backend. `STRATA_INKLING_IMAGE_MAX_MP` in the environment does the same (the config wins). **Whatever the cap, a request with pictures on the CPU reader is never ended by `engine_silence_s`**: its silence allowance is 3 times the measured time of its pictures plus a minute (at most 3 hours), or your own `engine_silence_s` when that is larger; one line says so. |
-| `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. Inkling-2-Mini keeps the share for any `max_tokens` of 16 or more, thinking or not. |
+| `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. A request that names no cap gets three quarters of the cap this server applies for it (the Chat settings', else the run config's `"max_tokens"`, else the context). `false` turns it off. Clients should not cap the reply far below what the context allows. Inkling-2-Mini keeps the share for any `max_tokens` of 16 or more, thinking or not. |
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
 | `think_eos_ban` | off | Reactively recovers when a turn hits a stop token (`<|im_end|>`, `<|endoftext|>`) mid-thinking with no answer and no pending tool call (#5839, #9245): steps one token with all valid stop-token IDs banned (`logit_bias: -100`, up to 16 times per reply) and resumes the turn unbiased. Normal turns stay single-pass with no bias and no extra prefill. Applies on engines reporting `logit_bias=1` (CUDA, HIP, Metal, single-slot and `--batch`, with or without drafting); no-op otherwise. |
 | `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
 | `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
-| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. |
+| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. For Qwen4 GGUF, also put `"STRATA_Q4_TAIL_EFFORT": "1"` in the run config's `env`. This moves `low`, `high` and `xhigh` to the end of text histories of at least 8,192 characters including tool definitions. Short prompts, pictures, continuing an assistant message and `off` keep the original format. Switching to or from `off` can still cause a full read. Moving the level can change answers or how much the model thinks. Remove the key to turn it off. |
 | `anthropic_thinking` | as the template | `"on_request"` renders a `/v1/messages` request that asks for no thinking without thinking, as Anthropic does. Claude Code's short helper calls need it. |
 | `tool_call_recovery` | on (since 0.2.8; off in 0.2.7 and before) | Also reads a declared tool's call written as `<parameter=NAME>`, as JSON inside `<tool_call>`, as a `<function=NAME>` block without `<tool_call>`, or as a second call inside one `<tool_call>`. On 1,462 agent turns 98.3% read as intended with it and 92.9% without; the 49 specimens of the test corpus read the same with it on or off. Only a declared tool's call is ever recovered; anything else stays text. `"tool_call_recovery": false` turns it off. |
 | `undeclared_tool_calls` | `"text"` | A well-formed call of a tool the request did not declare stays the text the model wrote, with `strata_rejected_tool_calls` beside it (the default, as since 0.2.2). `"call"` returns it as a tool call instead, for a client with its own policy for unknown names: it can answer the model with the tool names it has and ask again, which a call kept as text never lets it do. The environment variable `STRATA_UNDECLARED_TOOL_CALLS` sets the same; the config wins. Only a call the parser reads as a whole call is returned; prose and quoted examples stay text (#4622). |
@@ -578,6 +607,8 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `prevent_sleep` | off | Windows only: keeps the PC awake while a request runs or waits (`SetThreadExecutionState`). On Linux and macOS one startup line says it does nothing. |
 | `sampling` | the model card | Defaults for requests that leave sampling fields out, for example `{"temperature": 1.0, "top_p": 0.95, "top_k": 20}`. |
 | `aliases` | none | Extra model names listed in `/v1/models`, like llama-server's `--alias`. Any other name is still served. |
+| `max_tokens` | none | The answer cap, in tokens, for a request that names none: the number `/v1/models` publishes as `limit.output` and `/props` reports as `n_predict`, and the number such a request gets on all three APIs. A positive Chat setting from the web app wins over it; a request's own `max_tokens`, `max_completion_tokens` or `max_output_tokens` wins over both. A cap above the context room changes nothing. Anything but a positive whole number stops the server at start, so a typo does not vanish. Not passed to the engine: it has no default output cap. Inside a `vision` block, use `image_token_budget` (with `max_tokens` kept as a compatibility alias) — that key limits **image encoding resolution tokens**, not output length; lowering it below 512 degrades UI/click grounding (#11655). |
+| `opencc` | off | Opt-in Simplified↔Traditional Chinese streaming output filter via OpenCC (e.g. `"s2tw"`, `"s2twp"`, `"s2t"`, `"s2hk"`, `"tw2s"`, or a `.json` config path; also `--opencc` on the server command line, `STRATA_OPENCC`, or `serve/server_parts/opencc.txt`). Uses system `libopencc` or the Python `opencc` package when installed, leaving tool execution arguments, paths, commands, URLs and raw `/v1/completions` untouched while converting streamed prose, reasoning and user-facing tool dialog display fields (`question`, `header`, `label`, `description`, `title`, `hint`, `summary`, `message`, `prompt`). |
 | `fit_max_tokens` | `true` | A request whose `max_tokens` runs past the context gets it shortened to the room left. `false` (or `--no-fit-max-tokens`) returns 400 instead. A prompt that leaves no room is always refused. |
 | `engine_ready_s` | `900` | How long the engine may start without a sign of life, in seconds (`STRATA_ENGINE_READY_S` in the environment does the same; `0` = wait forever). A sign of life is a new line in the engine log or more bytes read from disk by the engine, and each one gives it another full period, so a big model read from a slow hard disk is not ended after 15 minutes while it is still loading; an engine that goes quiet for this long is ended (`the engine did not report READY within ... s`). The whole start ends after 2 hours (or 4 times this number if that is longer) whatever it prints. A start from the Terminal gives a model above 40 GB more (about 8 s per GB, at most 30 minutes) by writing this key into its run config. |
 | `engine_silence_s` | `300` | Ends the engine after this many seconds without a line during a request (`0` = wait forever). While a prompt is read, each chunk may take three times the previous one's time. |
@@ -638,10 +669,13 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   changed renders as before. `STRATA_TOOL_ARGS_AS_WRITTEN=0` in the environment turns it off.
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
-  work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained
-  decoding, with one generation per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
+  work and remote ones are refused. This is schema prompting followed by server validation on the ordinary path, or
+  grammar-constrained decoding when the engine takes token masks and `llguidance` is installed (below); one generation
+  per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
   without it the answer is only checked to be one JSON object. Malformed output returns **502** with
-  `error.code: structured_output_failed`, an invalid schema **400**. JSON formats combined with tools or MCP are refused.
+  `error.code: structured_output_failed`, an invalid schema **400**. Combined with `tools` the pair answers too
+  (#782: a tool-call turn passes through, the schema binds the final answer); with `strata_mcp` the token masks
+  must be live (**400** otherwise).
   Streaming buffers the answer and emits content only after validation. Math answers often hold LaTeX such as `\alpha`, which is
   not a valid JSON escape. Add `"repair_latex_escapes": true` to the `response_format` (or to `text.format` on `/v1/responses`) and,
   only after the strict parse failed, the server doubles the backslashes that are not valid escapes and checks the answer again.
@@ -727,6 +761,42 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   conversation and one bad value used to come back with every later turn. Four consecutive deep probes of 104,748
   cold prompt tokens then finished with no non-finite logits and nothing to clear, where the previous build poisoned
   on about seven of eight.
+
+This is **schema prompting followed by server validation** on the ordinary path. When the engine takes token masks
+(its INFO line says `token_mask=1`) and the Python package `llguidance` is installed (opt-in: `pip install llguidance` into
+the venv; the default install does not include it, so every deployment pays nothing for the mask path), the chat
+route's JSON formats are also **grammar-constrained**: before every generation window the engine asks the server
+(MQ) and the server answers with the tokens the grammar allows (MK) or free sampling (MF), so every emitted token
+advances the schema; a turn that opens a tool call leaves the grammar. On a batching engine (`--batch` / `parallel`)
+the masks work too: a constrained request runs on the engine's solo path only, never inside a batch slot and never
+with a mask on a `BGEN` line, and it waits for the slots to empty while other requests decode; constrained requests
+run one at a time, the ordinary batch of unconstrained requests is untouched. Without the engine support or the package
+the server says so once and validation after the turn is all there is. Either way one generation is made per
+request, with no hidden retry. Successful responses contain a validated JSON object. Malformed JSON,
+duplicate keys, non-finite numbers, schema violations and incomplete generations return **502** with
+`error.code: structured_output_failed`; invalid request schemas return **400**. While the masks are live the
+chat route also takes `tools` (and `strata_mcp: true`) together with a JSON format: the grammar has two
+branches, so a turn that calls a tool comes back as the call, unchecked against the schema, and only the final
+answer is masked to the schema and validated after the turn. A forced `tool_choice` does not arm the mask; such
+a request answers under schema prompting and the validation after the turn. Where the masks are not live, a
+JSON format combined with `strata_mcp` returns **400**; with plain `tools` the pair still answers (#782) - the
+call passes through and the schema binds the final answer. Without `response_format`, ordinary text and
+tool behavior stays the same, unless `STRATA_TOOL_MASK=1` is set in the environment: then bare tool calls are
+grammar-constrained too - the choice is the call or prose, prose just cannot start with a `<` (a `<tool_call`
+tag, special token or plain text, can only arrive through the call branch, where the tool name sits behind
+`STRATA_TOOL_NAME_ENUM`'s enumeration and the separator after the name frees the turn for the body); a `<`
+later in the prose stays free. The bare-call grammar applies on every API that offers tools and carries no
+JSON format: `/v1/chat/completions`, `/v1/responses` (without `text.format`) and `/v1/messages` (Anthropic -
+its sampling carries no response_format, so bare calls are the only calls the grammar can see there). The
+bare-call grammar is opt-in and off by default, and like every mask
+setting it needs an engine with `token_mask` and the `llguidance` package; without them the request is
+unconstrained exactly as before.
+
+Structured SSE buffers the answer while sending keep-alive comments. It emits content only after validation,
+then usage/timings and `[DONE]`; failures emit an SSE error and `[DONE]` without invalid content deltas.
+`/v1/status.structured_output` advertises the formats, validation method and buffered streaming behavior; its
+`constrained_decoding` says whether the token masks are live for this server, and its `tools_with_json` says
+whether this server takes tools together with a JSON format on `/v1/chat/completions`.
 
 ### Context and limits
 
@@ -904,8 +974,8 @@ system prompt with a billing header that changes on every request; the server pi
 | `--conversation-cache-swap-block-mib N` (opt-in) | Exchange compatible host K/V in blocks when switching between parked conversations, reusing the incoming buffers for the outgoing conversation. Set `N` to any whole number from 1 to 256 MiB (for example `17`); default `0` disables it and keeps the original switch and K/V retention. An existing retained K/V prefix that matches the current conversation uses the ordinary park and restore path instead of exchange. |
 | `--conversation-cache-park-gain N` (opt-in) | Park a conversation again only after it advanced N tokens past the copy it would replace. |
 | `--conversation-cache-rewind-keep N` (opt-in) | When a request continues this conversation and at most N of the engine's newest tokens lie past the point where it resumes (for example, the reasoning that a client strips and does not send back), the conversation is not parked. The follow-up then reads only its new tokens instead of first copying the conversation's whole K/V cache. Those N tokens are read again only if that earlier branch is used again. A request that shares only a small part of the conversation (for example only the system prompt) is parked as before. Default `0` parks as before. |
-| `--conversation-spill-persist` (opt-in) | Keep the SSD tier of the conversation cache across engine restarts and reboots. The tier then lives in `<data>/conversation-spill/fp-<model fingerprint>/`; at start the entries written by the same model and settings are adopted and found by token prefix like spills of the current run (a resumed session reads its tokens back from the SSD instead of prefilling them), and the folders of other models are removed. A second engine of the same model uses its own per-process folder. Entries have no time limit: one goes only when the size cap needs room (least recently used, read or written, first) or when a longer spill of the same conversation replaces it. Reading an entry leaves it on disk. Default off: a per-process folder removed when the engine ends. |
-| `--conversation-spill-idle-s N` (with `--conversation-spill-persist`) | What reaches the persistent SSD tier besides RAM evictions. After N seconds without a request (default `20`) the running conversation and then the parked ones the tier does not hold yet are written, one per wait (the running one as a snapshot held only for the write, again only after it has changed); a graceful stop (QUIT, or the server closing stdin) writes the rest, bounded to 12 s; and a snapshot larger than the RAM budget, or one physical RAM cannot take, is written to the tier at once instead of being dropped. So a conversation survives a restart, an idle unload or a reboot even when RAM never evicted it. `0` turns the idle writes off; the other two stay. Without `--conversation-spill-persist` nothing changes. |
+| `--conversation-spill-persist` (opt-in) | Keep the SSD tier of the conversation cache across engine restarts and reboots. The tier then lives in `<data>/conversation-spill/fp-<model fingerprint>/`; at start the entries written by the same model and settings are adopted and found by token prefix like spills of the current run (a resumed session reads its tokens back from the SSD instead of prefilling them), and the folders of other models are removed. A second engine of the same model uses its own per-process folder. Entries have no time limit: one goes only when the size cap needs room (least recently used, read or written, first) or when a longer spill of the same conversation replaces it. In either kind of tier, the replaced entry stays until the longer one is complete: for that time the tier may pass its size cap by that entry. If the disk has room for the longer one only without it, the replaced entry goes first. Reading an entry leaves it on disk. In the main engine (not Intel Arc/SYCL) every write to the SSD tier, persistent or not, must leave `--session-min-free-mib` free on the disk. When it would not, the tier first deletes its least recently used entries until the write fits, and refuses the write only if all of them are not enough; so when another program fills the disk, each write can leave the tier with fewer, newer conversations. Entries go only as far as a write needs the room. Default off: a per-process folder removed when the engine ends. |
+| `--conversation-spill-idle-s N` (with `--conversation-spill-persist`) | What reaches the persistent SSD tier besides RAM evictions. After N seconds without a request (default `20`) the running conversation and then the parked ones the tier does not hold yet are written, one per wait (the running one as a snapshot held only for the write, again only after it has changed). Each conversation is written once per state: one that a full tier pushed out is not written again until it changes, and the parked ones never push out the running one. A write refused for disk space is tried again in the next quiet period. A graceful stop (QUIT, or the server closing stdin) writes the rest, bounded to 12 s. A snapshot larger than the RAM budget, or one physical RAM cannot take, is written to the tier at once instead of being dropped. So a conversation survives a restart, an idle unload or a reboot even when RAM never evicted it. `0` turns the idle writes off; the other two stay. Without `--conversation-spill-persist` nothing changes. |
 | `--conversation-cache-min-free-mib N` | RAM floor, default 2560. Parking and session files are skipped when less than the snapshot plus the floor is available. |
 | `--memory-limit-mib N` (or `STRATA_MEMORY_LIMIT_MIB`) | Total RAM this engine's container may use, for when a container cannot see its own limit. Config `args`: `"--memory-limit-mib", "102400"`. `0` = none. |
 
@@ -974,7 +1044,7 @@ curl -X POST "http://127.0.0.1:8080/slots/0?action=restore" -H "Content-Type: ap
   Keep `DIR` private to the user that runs Strata.
 - `NAME` must be a plain file name inside `DIR`: no path, drive, stream (`:`), Windows device name, control character, leading
   dot or trailing dot or space. A save checks that the disk has room for the whole file plus `--session-min-free-mib` (engine
-  argument, default 4096, `0` = no check).
+  argument, default 4096, `0` = no check). The conversation cache's SSD tier checks the same minimum at every write (main engine).
 - `--session-save-reclaim` (engine argument, off by default) lets a save that fails its RAM check first release reconstructible
   host caches (retained K/V, oldest unpinned parked conversations, unpinned checkpoints), and the server waits up to 30 s for
   RAM accounting to catch up. It trades later prefix-cache hits for room to save and cannot guarantee a save.
@@ -990,9 +1060,16 @@ curl -X POST "http://127.0.0.1:8080/slots/0?action=restore" -H "Content-Type: ap
   no room; `500` for other I/O failures or an engine that ended. `error.published: true` means a save failed after its new
   file had replaced the old one. Requests must be `application/json` (else `415`) and come from no browser page, Strata's own
   page or a trusted origin.
-- Not supported with `--layer-split`, `--batch` or `--prompt-cache 0`. The engine has been run on Linux and CUDA
-  only for this feature. Exact token replay across restarts is not guaranteed: expert residency and CPU/GPU rounding can
-  change later output.
+- The reader is fail-closed: the magic, the version and the model-geometry hash are checked before any payload is
+  read, and every count is bounded before its bytes are taken, so an unrelated, older or truncated file is refused
+  rather than partly read.
+- With `--layer-split` a session file holds one image per stage: stage 0's own state, then the count of later stages and
+  each later stage's state, checkpoints and K/V (format v3).  The draft layer's K/V is written once, with the stage that
+  owns the draft head (the last stage when the drafter is loaded there, stage 0 otherwise).  Restore needs the identical
+  split: a file saved with a different stage count or a different layer carve is refused; a checkpoint whose
+  per-stage parts do not cover every stage is not saved in the first place.  Not supported with `--batch` or `--prompt-cache 0`. The
+  engine has been run on Linux and CUDA only for this feature. Exact token replay across restarts is not guaranteed:
+  expert residency and CPU/GPU rounding can change later output.
 
 ### The web page (Chat, Images, Monitor, About)
 
@@ -1213,6 +1290,15 @@ every turn, is encoded once.
 On an NVIDIA card under 24 GB the CPU encoder is the default, because the GPU encoder takes ~850 expert slots of a 16 GB card's ~4,500
 (about 5% of decode). `--vision gpu` is kept with a note.
 
+**Fused attention on NVIDIA (opt-in).** With `"env": {"STRATA_VIT_FA": "1"}` in this section, the GPU encoder computes its
+attention in one kernel instead of the cuBLAS products and needs no VRAM for the attention scores. It needs a card with compute
+capability 7.5 or newer and an encoder built with code for it: the released cuda12 and cuda13 packages carry it for RTX 20, 30,
+40 and 50 cards, the cuda12 package also for the A100 and as PTX for the H100 (an RTX 2080 Ti and an RTX 3090 ran it so far). On
+Turing (RTX 20), it accumulates two FP16 K=8 matrix operations in place of Ampere's K=16 operation. It rounds in other places
+than the cuBLAS path, so its results are close to the default's, not bit for bit the same. On an unsupported card or build, or
+with a head size greater than 96 or not a multiple of 8, the encoder prints one line and keeps the cuBLAS path. Unset or `0`,
+nothing changes.
+
 ### Sending a picture
 
 Terminal chat: type `/image <path>`, press Enter, then type your question. OpenAI API: an `image_url` part (a `data:` URL, an
@@ -1259,6 +1345,7 @@ bits of the answer: a switch that changes rounding can change a greedy answer at
 | K-quant experts read the prompt on MMQ | gfx12, Linux: UD-Q4/Q5/Q6_K_XL files (Q4_K, Q5_K, Q5_1, Q6_K experts) | `STRATA_MMQ_KQ=0` or `STRATA_GFX12_DEFAULTS=0` | Instead of dequantizing the experts to FP16 for hipBLASLt (R9700, UD-Q4_K_XL: prompt 4K +10%, 8K +14%, 32K +17%). It rounds differently: first-token KL against the FP16 path about 0.03. Models without K-quant experts never read it. |
 | gfx12 prompt staging ring | gfx12, Linux | `STRATA_GFX12_RING=0` or `STRATA_PREFILL_RING=96` | 256 slots below ~6K-token chunks, 192 up to 12K, 96 above (was 96): prompt 4K +16%, 2K +2%, 8K +3% on an R9700; bit-identical. |
 | Verify window launched from a helper thread (`STRATA_VERIFY_ASYNC_LAUNCH=1`) | Windows HIP: gfx1151 (Strix Halo) and gfx12 (RX 9060 XT / 9070 XT) | `STRATA_VERIFY_ASYNC_LAUNCH=0`, or `STRATA_GFX1151_DEFAULTS=0` / `STRATA_GFX12_DEFAULTS=0` | The main thread serves the GPU's doorbells while the launch call runs. Without it some starts stop after `captured the 1-token window` and Windows resets the driver (#7915, #7967). RX 9070 XT, reported in #7915: about 5 of 13 starts hung before, 0 of 6 with it; decode unchanged (122 tok/s with MTP at 256K). |
+| Prompt-lookup drafts off (`--suffix-draft 0`, `STRATA_SUFFIX_DRAFT=0`) | Windows HIP: gfx12 (RX 9060 XT / 9070 XT, R9700) | `--suffix-draft N` (or `STRATA_SUFFIX_DRAFT=N`), or `STRATA_GFX12_DEFAULTS=0` | #10781: on Windows gfx12 the engine died in amdhip64 (0xC0000005 in a runtime thread, or HIP 719) while prompt-lookup windows were in use; the same load ran clean with `--suffix-draft 0` (no lookup windows). The MTP's own windows are unaffected (`--spec`, `--mtp` stay). |
 | Per-architecture bitwise sets | sm_86, sm_60, sm_120 | See [below](#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default) | |
 | `STRATA_ADAPT_CALLBACK_WARMUP` | Linux | `=0` | Starts the GPU host-callback thread before the CPU pool pins the host thread. |
 | `STRATA_ADAPT_SIGNAL` | CUDA | `host` / `copy` | The overlap's per-layer "landed" signal is a stream-ordered copy into pinned memory on Linux and a host function on Windows. |
@@ -1336,6 +1423,7 @@ them on your own card.
 | `STRATA_HOST_CORE=last\|sibling` (or `--host-core`) | Windows | `last` puts the host thread on the last physical core, away from the core that gets the GPU's interrupts. `sibling` keeps it on the first core's other hardware thread, so the workers keep every core. The default `first` leaves a hybrid CPU as it is. | One layer-split box went from a ±6% swing to steady and 8% faster. |
 | `--pool-affinity measure` | Hybrid CPUs, native packs | Times the `all` and `p-cores` layouts at start (about a second) and takes the faster. The measurement is taken once; where the E-cores' speed changes while the engine runs, `--pool-affinity p-cores` is the steady choice. | |
 | `STRATA_KEEP_EMPTY_TURNS=1`, `STRATA_TOPK_STREAM=0` | | See [TROUBLESHOOTING.md](TROUBLESHOOTING.md). | |
+| `STRATA_NEMOCHONK_THINK_FIRST=1` | NemoChonk-Nano-95B-A7B, the server's environment | Ends the prompt with the opening of the thinking block, so that the model thinks before every reply. Left to itself it decides with its first token, and on a long prompt it often answers without. | Compact, three hidden lines to find, three wordings of 10 requests each: at 240k tokens of prompt 24 of 30 right without and 30 of 30 with it, at 500k 14 and 28 (RTX 4090). |
 | HIP `STRATA_DENSE_MMQ=1`, `STRATA_HIP_ADAPT_KERNEL_COPY=1` | HIP | See [AMD_HIP.md](AMD_HIP.md#model-and-serving-configuration). | |
 
 ### CUDA opt-in kernels (sm_80 and newer)
@@ -1421,6 +1509,17 @@ Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
 
+### Q3_K and Q2_K prompt experts on NVIDIA and AMD
+
+In a CUDA or HIP `q4_lite` build, set `STRATA_EXPERT_I8_KQUANTS=1` to let the tiled int8 prompt kernels handle
+Q3_K gate/up or down weights at 2,048 hidden and 512 expert features, or `STRATA_EXPERT_I8_KQUANTS=2` to enable
+both Q3_K and Q2_K. This can change answers. Leave the variable unset or set it to `0` to keep the previous path.
+Other values also leave it off.
+
+Both projections must be supported. The usual prompt routing and Q4_K down restrictions still apply.
+`STRATA_EXPERT_I8=0`, `STRATA_Q4_OPT=0` and exact modes disable this path. Q3_K and Q2_K use tiles 2 to 4 as
+shared memory allows, even when you request tile 5 or 8.
+
 ### Adaptive split top-k on Ada and 68-SM Ampere (opt-in)
 
 On a single-stage Qwen4 CUDA verifier (`q4_lite`), set `STRATA_TOPK_SPLIT_AT` to try split top-k when a decode
@@ -1435,7 +1534,8 @@ Choose a positive threshold up to the context capacity. Unset it or use `0` to d
 `STRATA_SELECT_LONG_AT` controls the [separate long-context selector](OLDER_GPUS.md), which also changes the scorer.
 
 The second graph costs VRAM and capture time. If instantiation runs out of memory, the verifier disables adaptation
-and retries the original graph once. Use one verifier at a time per GPU because the split kernel shares scratch space.
+and retries the original graph once. An original window that finds no VRAM frees the split graphs first.
+Use one verifier at a time per GPU because the split kernel shares scratch space.
 `STRATA_TOPK_SPLIT_TRACE=1` logs graph switches and split captures to stderr.
 
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
@@ -1517,11 +1617,16 @@ that the OS places.
 
 `--pool-cores LIST` (or `STRATA_POOL_CORES=LIST`, `"pool_cores": "2,4,6,8"` in the config, or `strata launch --pool-cores 2,4,6,8`)
 pins the workers to exactly these logical processors, in this order. Use it to leave cores for other programs, use one chiplet
-or test a layout. The list is numbers, ranges and `first-last:step` (`0,2,4,6`, `2-14:2`), as Task Manager and `lscpu` show them.
+or test a layout. On a dual-CCD Ryzen CPU with 3D V-Cache on one chiplet (for example a Ryzen 9 9950X3D), try `--pool-cores 2-14:2`
+to keep the workers on the cached chiplet (#9432). The list is numbers, ranges and `first-last:step` (`0,2,4,6`, `2-14:2`), as Task Manager and `lscpu` show them.
 The worker count is the length of the list; `--pool-workers N` takes the first N entries. Nothing is refused. The engine warns
 when two entries are the hardware threads of one core, when an entry is the host thread's processor, and when one is not a
 processor the process may use (it is left out). The option moves threads only and never changes a result. The Qwen3.6 engine
 (`strata-q36`) keeps its own `--pool-workers` and default placement.
+
+`STRATA_POOL_SPIN_US=N` sets how long an idle CPU worker spins before going to sleep (microseconds; default `20000`, i.e. 20 ms,
+preserving wake-up latency between decode rounds). Set `STRATA_POOL_SPIN_US=200` to keep unused cores cooler between rounds, or
+`STRATA_POOL_SPIN_US=0` to sleep immediately (#7698).
 
 ### Other threads (`--aux-cpus`, Linux, off by default)
 
@@ -1631,13 +1736,9 @@ decode, but their greedy output was not yet shown identical to 0.1.75.1, so they
   other sm_120 tiles), the prompt scratch placement `STRATA_PF_HC_REGION`, and the drafting / batching changes (`STRATA_SUFFIX_V2`,
   `STRATA_SUFFIX_SHADOW`, `STRATA_BATCH_WIDE_DF2`, `STRATA_BATCH_ASYNC_COMMIT`, `STRATA_SOLO_DF2_DEFER`).
 - Opt-in by their own switch, because they round differently from the released kernels: the Ozaki 3xFP16 QSA scorer
-  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`), and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
-  `STRATA_HC_Q8_FAST`; `ssp` accumulation matches the released exact order). Opt-in 0-ULP decode kernels on CUDA sm_80+ (`q4_lite`): `STRATA_HC_SOA128=1` (in-place 16B SoA LDG.128 HC Q8_0 down + 512-CTA direct-to-MMA up, +0.0 MiB steady-state VRAM) and `STRATA_GDN_PIPE_T8=1` (zero-spill 2-warp double-buffered `cp.async.cg` GDN recurrence for `T>=2`).
+  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`), and `STRATA_HC_Q8_Q4=1`. `STRATA_HC_Q8_FAST=1` matches exact rounding (`#8860`), and `STRATA_HC_Q8_FAST=2` is ON by default on Blackwell `sm_120` (`ssp` accumulation matches the released exact order). Opt-in 0-ULP decode kernels on CUDA sm_80+ (`q4_lite` package shape): `STRATA_HC_SOA128=1` (in-place 16B SoA LDG.128 HC Q8_0 down + 512-CTA direct-to-MMA up, +0.0 MiB steady-state VRAM) and `STRATA_GDN_PIPE_T8=1` (zero-spill 2-warp double-buffered `cp.async.cg` GDN recurrence for `T>=2`).
 - On everywhere (correctness fixes): DFlash2's causal masking on Qwen4 and the stricter check that a DFlash2 pack matches its target.
-- strata-q4-lite: the NVIDIA speed path (`STRATA_NV_Q4=1` / `STRATA_BW_Q4=1`) exists only in a build with `-DQ4LITE_BW_Q4=ON` (CMake default
-  OFF). The CUDA 13 packages (Windows and Linux) are built with it, so an RTX 50 / RTX PRO 6000 owner can opt in; with neither switch set
-  that build runs the stock path (the same kernels as a build without the option). The CUDA 12 packages are built without it: there the
-  switch is ignored with one line. `--kv seal4` / `seal2` need it on.
+- Qwen4 (`q4_lite` package shape): the standalone `strata-q4-lite` binary is retired in `0.2.45`; all Qwen4 GGUF and `.strata` builds run on the unified `strata` binary.
 
 ---
 
